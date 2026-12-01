@@ -13,7 +13,23 @@ internal static class ShellActions
     /// <summary>Opens a file with its default program, or an item of a shell place with its default command.</summary>
     public static bool Open(string path, IntPtr owner, string? verb = null)
     {
-        if (Core.PathTools.IsShellPlace(path)) return InvokeShellItem(path, owner, verb);
+        if (Core.CompressedFolders.ShouldStageForOpen(path, verb) && Core.CompressedFolders.TryStageEntryForOpen(path, out string staged))
+        {
+            return LaunchFile(staged, owner, verb);
+        }
+        if (Core.PathTools.IsShellPlace(path))
+        {
+            if (Core.CompressedFolders.IsEntry(path) && !string.Equals(verb, "properties", StringComparison.OrdinalIgnoreCase))
+            {
+                if (InvokeZipEntryKeepingFolderAlive(path, owner, verb)) return true;
+            }
+            return InvokeShellItem(path, owner, verb);
+        }
+        return LaunchFile(path, owner, verb);
+    }
+
+    private static bool LaunchFile(string path, IntPtr owner, string? verb)
+    {
         var info = new Native.SHELLEXECUTEINFO
         {
             cbSize = Marshal.SizeOf<Native.SHELLEXECUTEINFO>(),
@@ -86,6 +102,117 @@ internal static class ShellActions
         {
             Native.ILFree(pidl);
         }
+    }
+
+    /// <summary>
+    /// Invokes a ZIP shell item through its parent IShellFolder on a dedicated STA thread that stays alive for one
+    /// minute afterward, preventing Windows' zipfldr handler from deleting its temporary extraction folder before the
+    /// launched program has started.
+    /// </summary>
+    private static bool InvokeZipEntryKeepingFolderAlive(string location, IntPtr owner, string? verb)
+    {
+        var ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var thread = new Thread(() =>
+        {
+            IntPtr pidl = IntPtr.Zero;
+            IShellFolder? folder = null;
+            object? contextMenu = null;
+            IntPtr menu = IntPtr.Zero;
+            IntPtr verbAnsi = IntPtr.Zero;
+            IntPtr verbWide = IntPtr.Zero;
+            bool succeeded = false;
+            try
+            {
+                if (Native.SHParseDisplayName(location, IntPtr.Zero, out pidl, 0, out _) != 0 || pidl == IntPtr.Zero) return;
+                Guid folderId = Native.IID_IShellFolder;
+                if (Native.SHBindToParent(pidl, ref folderId, out IntPtr folderPointer, out IntPtr childPidl) != 0) return;
+                folder = (IShellFolder)Marshal.GetObjectForIUnknown(folderPointer);
+                Marshal.Release(folderPointer);
+
+                Guid menuId = Native.IID_IContextMenu;
+                if (folder.GetUIObjectOf(owner, 1, [childPidl], ref menuId, IntPtr.Zero, out IntPtr menuPointer) != 0) return;
+                contextMenu = Marshal.GetObjectForIUnknown(menuPointer);
+                Marshal.Release(menuPointer);
+                var context = (IContextMenu)contextMenu;
+
+                var invoke = new Native.CMINVOKECOMMANDINFOEX
+                {
+                    cbSize = Marshal.SizeOf<Native.CMINVOKECOMMANDINFOEX>(),
+                    fMask = Native.CMIC_MASK_UNICODE,
+                    hwnd = owner,
+                    lpDirectoryW = IntPtr.Zero,
+                    nShow = 1,
+                };
+                if (string.IsNullOrEmpty(verb))
+                {
+                    menu = Native.CreatePopupMenu();
+                    if (context.QueryContextMenu(menu, 0, 1, 0x7FFF, Native.CMF_DEFAULTONLY) < 0) return;
+                    uint defaultId = Native.GetMenuDefaultItem(menu, 0, 0);
+                    if (defaultId == 0xFFFFFFFF || defaultId < 1) return;
+                    invoke.lpVerb = (IntPtr)(defaultId - 1);
+                    invoke.lpVerbW = (IntPtr)(defaultId - 1);
+                }
+                else
+                {
+                    verbAnsi = Marshal.StringToHGlobalAnsi(verb);
+                    verbWide = Marshal.StringToHGlobalUni(verb);
+                    invoke.lpVerb = verbAnsi;
+                    invoke.lpVerbW = verbWide;
+                }
+
+                // Signal before InvokeCommand so the UI thread never deadlocks if zipfldr shows a modal password
+                // or executable-warning dialog parented to `owner`. An async failure in InvokeCommand is therefore
+                // handled by Windows' own shell error UI rather than falling back to InvokeShellItem.
+                ready.TrySetResult(true);
+                succeeded = context.InvokeCommand(ref invoke) >= 0;
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                if (ex is not (COMException or InvalidCastException)) CrashLog.Write(ex);
+                succeeded = false;
+            }
+            finally
+            {
+                ready.TrySetResult(false);
+                if (verbAnsi != IntPtr.Zero) Marshal.FreeHGlobal(verbAnsi);
+                if (verbWide != IntPtr.Zero) Marshal.FreeHGlobal(verbWide);
+                if (menu != IntPtr.Zero) Native.DestroyMenu(menu);
+            }
+
+            try
+            {
+                if (succeeded)
+                {
+                    long until = DateTime.UtcNow.AddMinutes(1).Ticks;
+                    while (DateTime.UtcNow.Ticks < until)
+                    {
+                        while (Native.PeekMessage(out Native.MSG message, IntPtr.Zero, 0, 0, 1))
+                        {
+                            Native.TranslateMessage(ref message);
+                            Native.DispatchMessage(ref message);
+                        }
+                        Thread.Sleep(30);
+                    }
+                }
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                CrashLog.Write(ex);
+            }
+            finally
+            {
+                Native.Release(contextMenu);
+                Native.Release(folder);
+                if (pidl != IntPtr.Zero) Native.ILFree(pidl);
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "Zip shell open",
+        };
+        thread.SetApartmentState(ApartmentState.STA);
+        thread.Start();
+        return ready.Task.GetAwaiter().GetResult();
     }
 
     /// <summary>The folder a shortcut points to, or null when it points to a file or cannot be read.</summary>
@@ -623,7 +750,7 @@ internal static class ShellContextMenu
         if (items.Pidls.Count == 0) return;
         Guid folderId = Native.IID_IShellFolder;
         if (Native.SHBindToParent(items.Pidls[0], ref folderId, out IntPtr folderPointer, out _) != 0) return;
-        var folder = (IShellFolder)Marshal.GetObjectForIUnknown(folderPointer);
+        IShellFolder? folder = (IShellFolder)Marshal.GetObjectForIUnknown(folderPointer);
         Marshal.Release(folderPointer);
         IntPtr menu = Native.CreatePopupMenu();
         object? contextMenu = null;
@@ -661,6 +788,20 @@ internal static class ShellContextMenu
                 ptInvoke = screen,
             };
             context.InvokeCommand(ref invoke);
+            // Windows' zipfldr handler deletes its extracted temporary file as soon as its IShellFolder is released.
+            // Keep the COM objects alive on the UI thread for one minute so the target program has time to open it.
+            if (sameFolder.Count > 0 && Core.CompressedFolders.IsEntry(sameFolder[0]) && SynchronizationContext.Current is { } syncContext)
+            {
+                object? deferredMenu = contextMenu;
+                IShellFolder? deferredFolder = folder;
+                contextMenu = null;
+                folder = null;
+                _ = Task.Delay(TimeSpan.FromMinutes(1)).ContinueWith(_ => syncContext.Post(_ =>
+                {
+                    Native.Release(deferredMenu);
+                    Native.Release(deferredFolder);
+                }, null), TaskScheduler.Default);
+            }
         }
         catch (COMException)
         {

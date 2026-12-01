@@ -268,6 +268,17 @@ begin
     RegDeleteValue(HKCU, RunKey, RunValue);
 end;
 
+procedure RemoveZipOpenTempRoot(const BaseTemp: String);
+var
+  AppTemp: String;
+begin
+  if BaseTemp = '' then Exit;
+  AppTemp := RemoveBackslashUnlessRoot(BaseTemp) + '\Nax-Explorer';
+  if DirExists(AppTemp + '\zip-open') then
+    DelTree(AppTemp + '\zip-open', True, True, True);
+  RemoveDir(AppTemp);
+end;
+
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   Size: Int64;
@@ -298,7 +309,11 @@ begin
     CloseBackgroundApp;
     Exit;
   end;
-  if (CurUninstallStep <> usPostUninstall) or not DirExists(DataFolder) then Exit;
+  if CurUninstallStep <> usPostUninstall then Exit;
+  RemoveZipOpenTempRoot(GetEnv('TEMP'));
+  RemoveZipOpenTempRoot(GetEnv('TMP'));
+  RemoveZipOpenTempRoot(ExpandConstant('{localappdata}\Temp'));
+  if not DirExists(DataFolder) then Exit;
   // The index and the model are large and can be kept for a later installation. A silent uninstall removes them, so
   // nothing is left behind, unless /KEEPDATA explicitly requests retaining only the index and model.
   RemoveAiData := not HasUninstallSwitch('/KEEPDATA');

@@ -141,6 +141,7 @@ internal static partial class Native
 
 
     public const uint CMF_NORMAL = 0x0;
+    public const uint CMF_DEFAULTONLY = 0x1;
     public const uint CMF_EXPLORE = 0x4;
     public const uint CMF_CANRENAME = 0x10;
     public const uint CMF_EXTENDEDVERBS = 0x100;
@@ -567,6 +568,9 @@ internal static partial class Native
 
     [DllImport("user32.dll")]
     public static extern bool DestroyMenu(IntPtr menu);
+
+    [DllImport("user32.dll")]
+    public static extern uint GetMenuDefaultItem(IntPtr menu, uint byPosition, uint flags);
 
     [DllImport("user32.dll")]
     public static extern uint TrackPopupMenuEx(IntPtr menu, uint flags, int x, int y, IntPtr hwnd, IntPtr parameters);

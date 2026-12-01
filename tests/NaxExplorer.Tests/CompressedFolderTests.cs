@@ -252,6 +252,77 @@ internal static class CompressedFolderTests
             Check.That(PathTools.SameLocation(root, listing.Parent), "archive parent is not its real folder");
             Check.That(ShellFolderReader.ResolveAsync(Path.Combine(root, "missing.zip")).GetAwaiter().GetResult() is null, "missing archive resolved");
         });
+        yield return ("zip_stage_entry_for_open_extracts_read_only_copy_without_locking_archive", "Staging a ZIP entry extracts an intact read-only copy with Zone.Identifier preserved, leaves the source archive unlocked and unchanged, and rejects invalid or missing entries.", () =>
+        {
+            string root = Fixtures.TempFolder("zip-stage-open");
+            string tempRoot = Path.Combine(root, "staged");
+            string zip = CreateZip(root);
+            byte[] before = File.ReadAllBytes(zip);
+            File.WriteAllText(zip + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n");
+
+            string rootEntry = CompressedFolders.Location(zip + @"\root.txt");
+            string nestedEntry = CompressedFolders.Location(zip + @"\Nested\readme.txt");
+            Check.That(CompressedFolders.TryStageEntryForOpen(rootEntry, out string stagedRoot, tempRoot), "root entry staging failed");
+            Check.That(CompressedFolders.TryStageEntryForOpen(nestedEntry, out string stagedNested, tempRoot), "nested entry staging failed");
+
+            Check.Equal("root payload", File.ReadAllText(stagedRoot));
+            Check.Equal("nested payload", File.ReadAllText(stagedNested));
+            Check.That((File.GetAttributes(stagedRoot) & FileAttributes.ReadOnly) != 0, "staged root file is not read-only");
+            Check.That((File.GetAttributes(stagedNested) & FileAttributes.ReadOnly) != 0, "staged nested file is not read-only");
+            Check.Equal("root.txt", Path.GetFileName(stagedRoot));
+            Check.Equal("readme.txt", Path.GetFileName(stagedNested));
+            Check.That(File.Exists(stagedRoot + ":Zone.Identifier"), "Zone.Identifier stream was not copied to staged file");
+            Check.That(File.ReadAllText(stagedRoot + ":Zone.Identifier").Contains("ZoneId=3", StringComparison.Ordinal), "ZoneId=3 missing from staged ADS");
+            Check.Sequence(before, File.ReadAllBytes(zip));
+
+            // Source archive remains unlocked so another writer can open it while staging runs.
+            using (var writerCheck = new FileStream(zip, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+            {
+                Check.That(CompressedFolders.TryStageEntryForOpen(rootEntry, out string concurrentStage, tempRoot), "staging blocked by concurrent archive handle");
+                Check.Equal("root payload", File.ReadAllText(concurrentStage));
+            }
+
+            // Missing, directory, traversal, and reserved-device entries fail cleanly without leaving directories behind.
+            int dirsBefore = Directory.GetDirectories(tempRoot).Length;
+            Check.That(!CompressedFolders.TryStageEntryForOpen(CompressedFolders.Location(zip + @"\missing.txt"), out _, tempRoot), "missing entry staged");
+            Check.That(!CompressedFolders.TryStageEntryForOpen(CompressedFolders.Location(zip + @"\Nested"), out _, tempRoot), "directory entry staged");
+            Check.That(!CompressedFolders.TryStageEntryForOpen(CompressedFolders.Location(zip + @"\..\escape.txt"), out _, tempRoot), "traversal entry staged");
+            Check.That(!CompressedFolders.TryStageEntryForOpen(CompressedFolders.Location(zip + @"\CON.txt"), out _, tempRoot), "reserved device name staged");
+            Check.That(!CompressedFolders.TryStageEntryForOpen(CompressedFolders.Location(zip + @"\CON.tar.gz"), out _, tempRoot), "multi-extension reserved device name staged");
+            Check.That(!CompressedFolders.TryStageEntryForOpen(CompressedFolders.Location(zip + @"\CON .txt"), out _, tempRoot), "space-padded reserved device name staged");
+            Check.Equal(dirsBefore, Directory.GetDirectories(tempRoot).Length);
+        });
+        yield return ("zip_stage_for_open_policy_and_cleanup_respect_verbs_executables_and_age", "Staging policy defers default-verb executables and properties to Windows while staging documents and OpenWith/Edit, and cleanup removes only expired read-only staging folders.", () =>
+        {
+            string root = Fixtures.TempFolder("zip-stage-policy");
+            string zip = CreateZip(root);
+            string doc = CompressedFolders.Location(zip + @"\root.txt");
+            string exe = CompressedFolders.Location(zip + @"\Setup.exe");
+            string bat = CompressedFolders.Location(zip + @"\run.bat");
+
+            Check.That(CompressedFolders.ShouldStageForOpen(doc, null), "document default open should stage");
+            Check.That(CompressedFolders.ShouldStageForOpen(doc, "open"), "document open verb should stage");
+            Check.That(CompressedFolders.ShouldStageForOpen(doc, "openas"), "document openas verb should stage");
+            Check.That(CompressedFolders.ShouldStageForOpen(doc, "edit"), "document edit verb should stage");
+            Check.That(!CompressedFolders.ShouldStageForOpen(doc, "properties"), "properties verb should not stage");
+            Check.That(!CompressedFolders.ShouldStageForOpen(exe, null), "exe default open should defer to zipfldr");
+            Check.That(!CompressedFolders.ShouldStageForOpen(bat, "open"), "bat open verb should defer to zipfldr");
+            Check.That(CompressedFolders.ShouldStageForOpen(bat, "edit"), "bat edit verb should stage");
+            Check.That(CompressedFolders.ShouldStageForOpen(bat, "openas"), "bat openas verb should stage");
+            Check.That(!CompressedFolders.ShouldStageForOpen(CompressedFolders.Location(zip), null), "archive root should not stage");
+
+            string tempRoot = Path.Combine(root, "cleanup");
+            Check.That(CompressedFolders.TryStageEntryForOpen(doc, out string oldFile, tempRoot), "old file staging failed");
+            Check.That(CompressedFolders.TryStageEntryForOpen(doc, out string freshFile, tempRoot), "fresh file staging failed");
+            string oldDir = Path.GetDirectoryName(oldFile)!;
+            string freshDir = Path.GetDirectoryName(freshFile)!;
+            Directory.SetCreationTimeUtc(oldDir, DateTime.UtcNow.AddHours(-48));
+
+            CompressedFolders.CleanupStagedFiles(tempRoot, TimeSpan.FromHours(24));
+            Check.That(!Directory.Exists(oldDir), "expired read-only staging folder was not removed");
+            Check.That(File.Exists(freshFile), "fresh staging folder was removed prematurely");
+            Check.That(Directory.Exists(freshDir), "fresh staging directory missing");
+        });
     }
 
     private static string CreateZip(string root)
