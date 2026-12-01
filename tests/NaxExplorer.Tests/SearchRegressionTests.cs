@@ -117,6 +117,70 @@ internal static class SearchRegressionTests
             Check.That(HybridSearch.MeaningFloor(scores, .90f) <= .90f, "background rejected the strongest result");
             Check.That(HybridSearch.MeaningFloor(Enumerable.Repeat(.70f, 250).ToArray(), .70f) >= HybridSearch.MinSimilarity, "weak background lowered the minimum similarity");
         });
+        yield return ("semantic_background_rejects_weak_noise_in_large_mixed_index", "In a large mixed index with low average similarity, weak extreme-value noise below the statistical floor is rejected instead of clamping the floor down to the best random document.", () =>
+        {
+            var scores = new float[5000];
+            var random = new Random(13);
+            for (int i = 0; i < scores.Length; i++) scores[i] = 0.72f + (float)random.NextDouble() * 0.06f;
+            float bestNoise = 0.785f;
+            float floor = HybridSearch.MeaningFloor(scores, bestNoise);
+            Check.That(floor > bestNoise, $"expected floor above weak noise {bestNoise:F3}, got {floor:F3}");
+        });
+        yield return ("filename_with_extension_query_finds_path_and_content_matches_without_semantic_guesses", "Searching a concrete filename plus context word finds parent-folder and content matches, never loads the semantic model, and returns no semantic guesses when absent.", () =>
+        {
+            using var store = NewStore();
+            const string exactName = @"C:\files\gemini_instructions.md";
+            const string inGeminiFolder = @"C:\files\.gemini\rules\instructions.md";
+            const string unrelatedInGemini = @"C:\files\.gemini\rules\other.txt";
+            const string contentMention = @"C:\files\notes\instructions.md";
+            const string junk = @"C:\files\downloads\conversations.json";
+            store.SaveNamesOnly([(exactName, 1, 1), (inGeminiFolder, 1, 1), (unrelatedInGemini, 1, 1)]);
+            store.Save(contentMention, 1, 1, FileState.Indexed, [Chunk("guidelines for gemini workflows")]);
+            store.Save(junk, 1, 1, FileState.Indexed, [Chunk("unrelated json payload")]);
+            using var unused = UnusedModel();
+            var search = new HybridSearch(store, unused);
+
+            var hits = search.Search("instructions.md gemini", null, 20);
+            Check.Sequence([exactName, inGeminiFolder, contentMention], hits.Select(h => h.Path));
+            Check.That(hits[0].Kinds.HasFlag(MatchKind.Name), "exact name match missing Name flag");
+            Check.That(hits[1].Kinds.HasFlag(MatchKind.Name), "path+filename match missing Name flag");
+            Check.That(hits[2].Kinds.HasFlag(MatchKind.Name) && hits[2].Kinds.HasFlag(MatchKind.Words), "filename+content match missing combined flags");
+
+            Check.Equal(0, search.Search("missing.md gemini", null, 20).Count);
+        });
+        yield return ("filename_plus_content_lookup_preserves_bm25_order_beyond_200_candidates", "When hundreds of files share a filename alongside hundreds of unrelated content hits, filename-plus-content lookup still finds and ranks the strongest BM25 match without batch or global truncation.", () =>
+        {
+            using var store = NewStore();
+            // 420 unrelated notes that contain "migration" so global ListDepth (400) would crowd out readme.md.
+            for (int i = 0; i < 420; i++)
+                store.Save($@"C:\files\unrelated_{i:D3}.txt", 1, 1, FileState.Indexed, [Chunk("migration migration migration migration")]);
+            // 255 files named readme.md (beyond the 200-ID IN-clause threshold); the best match sits at index 254.
+            for (int i = 0; i < 254; i++)
+                store.Save($@"C:\files\pkg_{i:D3}\readme.md", 1, 1, FileState.Indexed, [Chunk("general overview without target keyword")]);
+            const string bestReadme = @"C:\files\pkg_254\readme.md";
+            store.Save(bestReadme, 1, 1, FileState.Indexed, [Chunk("database migration checklist and migration verification steps")]);
+
+            using var unused = UnusedModel();
+            var hits = new HybridSearch(store, unused).Search("readme.md migration", null, 10);
+            Check.Equal(bestReadme, hits.Single().Path, "best readme.md was truncated or missed");
+            Check.That(hits[0].Kinds.HasFlag(MatchKind.Name) && hits[0].Kinds.HasFlag(MatchKind.Words), "combined flags missing");
+        });
+        yield return ("version_numbers_and_abbreviations_are_not_mistaken_for_filenames", "Queries containing numeric version dots or abbreviations still run semantic search.", () =>
+        {
+            Check.That(SearchQuery.IsFilenameToken("instructions.md"), "instructions.md should be a filename token");
+            Check.That(SearchQuery.IsFilenameToken("archive.7z"), "archive.7z should be a filename token");
+            Check.That(SearchQuery.IsFilenameToken("main.c"), "main.c should be a filename token");
+            Check.That(!SearchQuery.IsFilenameToken("19.3"), "version 19.3 must not be a filename token");
+            Check.That(!SearchQuery.IsFilenameToken("v2.4"), "version v2.4 must not be a filename token");
+            Check.That(!SearchQuery.IsFilenameToken("Dr."), "abbreviation Dr. must not be a filename token");
+            Check.That(!SearchQuery.IsFilenameToken("u.s.a"), "initialism u.s.a must not be a filename token");
+
+            using var store = NewStore();
+            store.Save(@"C:\files\runbook.txt", 1, 1, FileState.Indexed, [Chunk("database upgrade guide")]);
+            using var host = new EmbedderHost(() => new ConstantEmbedder());
+            var hits = new HybridSearch(store, host).Search("oracle 19.3 upgrade", null, 10);
+            Check.That(hits.Any(h => h.Kinds.HasFlag(MatchKind.Meaning)), "numeric version blocked semantic search");
+        });
     }
 
     private static IndexStore NewStore() => IndexStore.Open(Path.Combine(Fixtures.TempFolder("search-regressions"), "index.db"), "test-model");

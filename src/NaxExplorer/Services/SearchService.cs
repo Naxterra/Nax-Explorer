@@ -187,6 +187,21 @@ internal sealed class SearchService : IDisposable
     }
 
     /// <summary>
+    /// True when a new search in <paramref name="location"/> should start in Smart mode by default: either the folder is
+    /// fully covered by the index, or the user is at This PC where a live crawl would scan every fixed drive.
+    /// Partially covered folders such as C:\ default to Exact so unindexed subfolders are not silently skipped.
+    /// </summary>
+    public bool DefaultSmartFor(string location)
+    {
+        lock (_gate)
+        {
+            if (_search is null || _roots.Count == 0) return false;
+            if (PathTools.IsThisPc(location)) return true;
+            return _roots.Any(root => PathTools.IsSameOrInside(location, root));
+        }
+    }
+
+    /// <summary>
     /// Runs a smart search on a background thread. Returns an empty list when AI search is not running. Without
     /// <paramref name="meaning"/> only names and exact words are searched, which needs no model and answers at once.
     /// </summary>

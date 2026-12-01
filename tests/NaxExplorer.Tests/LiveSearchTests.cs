@@ -117,6 +117,20 @@ internal static class LiveSearchTests
             Check.Sequence(["top match.txt"], hits.Select(h => h.Entry.Name));
         });
 
+        yield return ("live_search_matches_filename_with_parent_folder_context", "A recursive exact name search for a file and parent folder finds the matching file without matching unrelated files in that folder.", () =>
+        {
+            string folder = Fixtures.TempFolder("live-path");
+            string wanted = Fixtures.Write(folder, @"tools\.gemini\rules\instructions.md", "content");
+            Fixtures.Write(folder, @"tools\.gemini\rules\other.md", "content");
+            Fixtures.Write(folder, @"other\instructions.md", "content");
+            var hits = Run(new SearchRequest(folder, "instructions.md gemini", InNames: true, InContents: false, Recursive: true, IncludeHidden: true));
+            Check.Sequence([wanted], hits.Select(h => h.Entry.FullPath));
+
+            string insideGemini = Path.Combine(folder, "tools", ".gemini");
+            var scopedHits = Run(new SearchRequest(insideGemini, "instructions.md gemini", InNames: true, InContents: false, Recursive: true, IncludeHidden: true));
+            Check.Sequence([wanted], scopedHits.Select(h => h.Entry.FullPath));
+        });
+
         yield return ("live_search_does_not_follow_a_junction_back_into_its_parent", "A junction that points to its own parent folder is not walked, so the search ends and reports each file once.", () =>
         {
             string folder = Fixtures.TempFolder("junction");

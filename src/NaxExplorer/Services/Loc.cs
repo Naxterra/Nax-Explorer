@@ -266,7 +266,7 @@ internal static class Loc
         ["MatchName"] = ("name", "Name"),
         ["MatchWords"] = ("words", "Wörter"),
         ["MatchMeaning"] = ("meaning", "Bedeutung"),
-        ["PartialCoverage"] = ("Only the indexed parts of this folder are searched by meaning.", "Nur die indizierten Teile dieses Ordners werden nach Bedeutung durchsucht."),
+        ["PartialCoverage"] = ("Smart search only searches the indexed folders inside this location.", "Die Smart-Suche durchsucht nur die indizierten Ordner an diesem Ort."),
         ["AddFolderToAiIndex"] = ("✨ Add this folder to the AI index", "✨ Diesen Ordner zum KI-Index hinzufügen"),
         ["AddedToIndex"] = ("{0} is added to the AI index. It is searchable by meaning once indexing is done.", "{0} wird zum KI-Index hinzugefügt. Nach der Indizierung ist er nach Bedeutung durchsuchbar."),
 

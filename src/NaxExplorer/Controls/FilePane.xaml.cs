@@ -3033,7 +3033,7 @@ public sealed partial class FilePane : UserControl
         state.Query = query;
         if (firstSearch)
         {
-            state.Smart = App.Instance!.Search.IsRunning && App.Instance.Search.CoverageOf(_tab.Location) != Coverage.None;
+            state.Smart = App.Instance!.Search.DefaultSmartFor(_tab.Location);
             _tab.Selection = SelectedPaths.Take(500).ToList();
         }
         _tab.Search = state;

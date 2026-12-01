@@ -208,10 +208,10 @@ public static partial class TextExtractor
         return text.Length > maxChars ? text.ToString(0, maxChars) : text.ToString();
     }
 
-    /// <summary>Removes scripts, styles and tags and decodes entities, keeping line breaks at block elements.</summary>
+    /// <summary>Removes scripts, styles, comments and tags and decodes entities, keeping line breaks at block elements.</summary>
     public static string HtmlToText(string html)
     {
-        string withoutCode = ScriptOrStyle().Replace(html, " ");
+        string withoutCode = ScriptStyleOrComment().Replace(html, " ");
         string withBreaks = BlockTag().Replace(withoutCode, "\n");
         string withoutTags = AnyTag().Replace(withBreaks, "");
         return WebUtility.HtmlDecode(withoutTags);
@@ -313,8 +313,10 @@ public static partial class TextExtractor
         return false;
     }
 
-    [GeneratedRegex(@"<(script|style)\b[^>]*>.*?</\1\s*>", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
-    private static partial Regex ScriptOrStyle();
+    // Strip comments, scripts and styles in one left-to-right pass so a closed comment mentioning "<script>" never
+    // triggers unclosed-block removal, while blocks truncated mid-stream still stop at end of input.
+    [GeneratedRegex(@"<!--.*?(?:-->|$)|<(script|style)\b[^>]*>.*?(?:</\1\s*>|$)", RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex ScriptStyleOrComment();
 
     [GeneratedRegex(@"<\s*/?\s*(p|div|br|li|tr|h[1-6]|table|section|article|header|footer)\b[^>]*>", RegexOptions.IgnoreCase)]
     private static partial Regex BlockTag();

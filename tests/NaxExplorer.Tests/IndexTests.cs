@@ -257,6 +257,103 @@ internal static class IndexTests
             Check.Sequence(before, Snapshot(text, docx), "file state");
         });
 
+        yield return ("indexer_skips_minified_files_and_keeps_structured_data_fts_only", "Minified bundles and lockfiles stay name-only, JSON and license notices remain full-text searchable without vectors, and prose files receive vectors.", () =>
+        {
+            string folder = Fixtures.TempFolder("hygiene");
+            string minifiedName = Fixtures.Write(folder, "app.min.js", "function a(){return 1;}");
+            string lockfile = Fixtures.Write(folder, "package-lock.json", "{\"lockfileVersion\":3}");
+            string minifiedBody = Fixtures.Write(folder, "bundle.js", string.Concat(Enumerable.Repeat("const x=a(b,c);return{d:e,f:g};", 120)));
+            string jsonData = Fixtures.Write(folder, "config.json", "{\n  \"endpoint\": \"sap-hana-prod\",\n  \"port\": 30015\n}");
+            string notice = Fixtures.Write(folder, "THIRD_PARTY_NOTICES.txt", "Copyright notice for bundled library components.");
+            string prose = Fixtures.Write(folder, "guide.md", "How to perform a clean database migration over the weekend.");
+
+            Check.That(!IndexRules.ReadsText(minifiedName, 200), "minified filename should not read text");
+            Check.That(!IndexRules.ReadsText(lockfile, 200), "lockfile should not read text");
+            Check.That(IndexRules.LooksMinifiedOrGenerated(File.ReadAllText(minifiedBody)), "minified body not detected");
+            Check.That(!IndexRules.LooksMinifiedOrGenerated(string.Concat(Enumerable.Repeat("This is normal readable prose with spaces. ", 80))), "normal prose misclassified as minified");
+
+            using IndexStore store = NewStore(out _);
+            var embedCalls = 0;
+            using var host = new EmbedderHost(() => new CountingEmbedder(() => Interlocked.Increment(ref embedCalls)));
+            using (var indexer = new Indexer(store, host) { PauseInFullScreen = false, PauseOnBattery = false })
+            {
+                indexer.Start([folder]);
+                WaitFor(() => store.Counts().Files == 6 && indexer.Status.Phase == IndexerPhase.Idle && indexer.Status.Queued == 0, "hygiene indexing");
+            }
+
+            Check.Equal(FileState.NameOnly, store.Find(minifiedName)!.State, "app.min.js state");
+            Check.Equal(FileState.NameOnly, store.Find(lockfile)!.State, "package-lock.json state");
+            Check.Equal(FileState.NameOnly, store.Find(minifiedBody)!.State, "bundle.js state");
+            Check.Equal(FileState.Indexed, store.Find(jsonData)!.State, "config.json state");
+            Check.Equal(FileState.Indexed, store.Find(notice)!.State, "THIRD_PARTY_NOTICES.txt state");
+            Check.Equal(FileState.Indexed, store.Find(prose)!.State, "guide.md state");
+
+            // Exact words still find JSON and license notices, while only prose has semantic vectors.
+            Check.Equal(1, store.FullText(["sap-hana-prod"], false, 10).Count, "json FTS hit");
+            Check.Equal(1, store.FullText(["bundled", "library"], false, 10).Count, "notice FTS hit");
+            VectorTable vectors = store.LoadVectors();
+            long proseId = store.Find(prose)!.Id;
+            Check.Sequence([proseId], vectors.FileIds.Distinct(), "only prose file should carry vectors");
+            Check.Equal(1, embedCalls, "only one embed batch expected");
+        });
+
+        yield return ("indexer_rule_upgrade_cleans_existing_index_without_reembedding_documents", "On a rule version upgrade, existing indexes downgrade newly excluded files to name-only and strip vectors from structured files while keeping healthy documents untouched.", () =>
+        {
+            string folder = Fixtures.TempFolder("rule-upgrade");
+            string bigJson = Fixtures.Write(folder, "dump.json", new string('a', (int)IndexRules.MaxStructuredBytes + 1024));
+            string smallJson = Fixtures.Write(folder, "settings.json", "{\n  \"theme\": \"dark\",\n  \"token\": \"alpha99\"\n}");
+            string prose = Fixtures.Write(folder, "notes.txt", "Annual maintenance checklist and recovery procedure.");
+
+            using IndexStore store = NewStore(out _);
+            // Simulate an older index created before RulesVersion 2: every file already has vectors and no rules meta.
+            void Seed(string path, string text)
+            {
+                var info = new FileInfo(path);
+                store.Save(path, info.Length, info.LastWriteTimeUtc.Ticks, FileState.Indexed, Pieces(text));
+            }
+            Seed(bigJson, "old giant json chunk");
+            Seed(smallJson, "theme dark token alpha99");
+            Seed(prose, "Annual maintenance checklist and recovery procedure.");
+
+            bool embedderUsed = false;
+            using var host = new EmbedderHost(() =>
+            {
+                embedderUsed = true;
+                return new FakeEmbedder();
+            });
+            using (var indexer = new Indexer(store, host) { PauseInFullScreen = false, PauseOnBattery = false })
+            {
+                indexer.Start([folder]);
+                WaitFor(() => store.GetMeta("rules") == IndexRules.RulesVersion.ToString() && indexer.Status.Phase == IndexerPhase.Idle, "rule upgrade scan");
+            }
+
+            Check.That(!embedderUsed, "rule upgrade unnecessarily invoked the embedding model for unchanged documents");
+            Check.Equal(FileState.NameOnly, store.Find(bigJson)!.State, "oversized json downgraded");
+            Check.Equal(0, store.FullText(["giant"], false, 10).Count, "oversized json chunks removed");
+            Check.Equal(FileState.Indexed, store.Find(smallJson)!.State, "small json kept FTS-indexed");
+            Check.Equal(1, store.FullText(["alpha99"], false, 10).Count, "small json FTS preserved");
+            Check.Sequence([store.Find(prose)!.Id], store.LoadVectors().FileIds.Distinct(), "only prose keeps vectors");
+        });
+
+        yield return ("indexer_rule_upgrade_reextracts_html_and_commits_rules_after_draining", "When an older index holds an unchanged HTML file with leaked script text, the rule upgrade re-extracts it cleanly and persists the new rule version once queued HTML work finishes.", () =>
+        {
+            string folder = Fixtures.TempFolder("rule-upgrade-html");
+            string html = Fixtures.Write(folder, "page.html", "<html><body><p>Clean heading</p><script>throw new Error('leaked_bundle_code');");
+            using IndexStore store = NewStore(out _);
+            var info = new FileInfo(html);
+            store.Save(html, info.Length, info.LastWriteTimeUtc.Ticks, FileState.Indexed, Pieces("leaked_bundle_code old script text"));
+
+            using var host = new EmbedderHost(() => new FakeEmbedder());
+            using (var indexer = new Indexer(store, host) { PauseInFullScreen = false, PauseOnBattery = false })
+            {
+                indexer.Start([folder]);
+                WaitFor(() => store.GetMeta("rules") == IndexRules.RulesVersion.ToString() && indexer.Status.Phase == IndexerPhase.Idle, "html rule upgrade");
+            }
+
+            Check.Equal(0, store.FullText(["leaked_bundle_code"], false, 10).Count, "stale script text remained after upgrade");
+            Check.Equal(1, store.FullText(["Clean", "heading"], false, 10).Count, "visible HTML heading missing after upgrade");
+        });
+
         yield return ("chunker_preserves_words_across_bare_cr_line_endings", "Bare carriage-return line endings separate lines instead of concatenating neighboring words.", () =>
         {
             string cleaned = Chunker.Clean("alpha\rbeta\r\ngamma\r\rdelta");
@@ -318,6 +415,19 @@ internal static class IndexTests
         public string Device => "test";
         public float[][] Embed(IReadOnlyList<string> texts, CancellationToken token = default) => texts.Select(_ => new FakeEmbedder().Embed(["passage: " + passage])[0]).ToArray();
         public void Dispose() { }
+    }
+
+    private sealed class CountingEmbedder(Action onEmbed) : IEmbedder
+    {
+        private readonly FakeEmbedder _inner = new();
+        public int Dimensions => _inner.Dimensions;
+        public string Device => _inner.Device;
+        public float[][] Embed(IReadOnlyList<string> texts, CancellationToken token = default)
+        {
+            onEmbed();
+            return _inner.Embed(texts, token);
+        }
+        public void Dispose() => _inner.Dispose();
     }
 
     private static IndexStore NewStore(out string folder)

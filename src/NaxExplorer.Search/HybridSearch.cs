@@ -46,11 +46,18 @@ public sealed class HybridSearch
 
     /// <summary>
     /// In a larger index the floor also rises above the background: the mean similarity of each document to the query plus
-    /// this many standard deviations, so the cut-off follows how this query relates to this collection.
+    /// this many standard deviations (growing gently with log10 of collection size), so extreme-value noise from tens of
+    /// thousands of unrelated documents cannot leak through.
     /// </summary>
     internal const float BackgroundSpread = 2.5f;
 
     internal const int BackgroundMinimum = 200;
+
+    /// <summary>
+    /// Only when the collection's average document already reaches this similarity (a homogeneous folder where nearly
+    /// every document is relevant) is the background threshold capped at the best document.
+    /// </summary>
+    internal const float HomogeneousCollectionMean = 0.82f;
 
     /// <summary>The lowest similarity a document found only by meaning may have.</summary>
     internal static float MeaningFloor(ReadOnlySpan<float> scores, float best)
@@ -65,7 +72,10 @@ public sealed class HybridSearch
         }
         double mean = sum / scores.Length;
         double deviation = Math.Sqrt(Math.Max(0, squares / scores.Length - mean * mean));
-        return Math.Max(floor, Math.Min(best, (float)(mean + BackgroundSpread * deviation)));
+        double spread = BackgroundSpread + 0.45 * Math.Log10((double)scores.Length / BackgroundMinimum);
+        float background = (float)(mean + spread * deviation);
+        if (mean >= HomogeneousCollectionMean) background = Math.Min(best, background);
+        return Math.Max(floor, background);
     }
 
     private const int ListDepth = 400;
@@ -131,15 +141,26 @@ public sealed class HybridSearch
             return candidate;
         }
 
-        // 1. Names.
+        // 1. Names (full filename matches first, then filename + folder path matches).
         var named = new List<(long Id, int Tier, string Name)>();
+        List<long>? filenameTokenMatches = parsed.HasFilenameToken && parsed.NonFilenameTerms.Count > 0 ? [] : null;
         foreach (var (id, path) in paths)
         {
-            string name = System.IO.Path.GetFileName(path);
-            if (!parsed.MatchesName(name)) continue;
             if (!InScope(id)) continue;
-            // The whole query as written comes before the words in another order, and short names before long ones.
-            named.Add((id, parsed.NameTier(name), name));
+            string name = System.IO.Path.GetFileName(path);
+            if (parsed.MatchesName(name))
+            {
+                // The whole query as written comes before the words in another order, and short names before long ones.
+                named.Add((id, parsed.NameTier(name), name));
+            }
+            else if (parsed.MatchesPath(path, scope))
+            {
+                named.Add((id, 4, name));
+            }
+            else if (filenameTokenMatches is not null && parsed.MatchesFilenameTokens(name))
+            {
+                filenameTokenMatches.Add(id);
+            }
         }
         named = named.OrderBy(n => n.Tier).ThenBy(n => n.Name.Length).ThenBy(n => n.Name, StringComparer.OrdinalIgnoreCase).ThenBy(n => paths[n.Id], StringComparer.OrdinalIgnoreCase).ToList();
         for (int rank = 0; rank < named.Count; rank++)
@@ -163,12 +184,25 @@ public sealed class HybridSearch
             candidate.Score += 1.0 / (FusionK + ++wordRank);
             candidate.Snippet = hit.Snippet;
         }
+        if (filenameTokenMatches is { Count: > 0 })
+        {
+            // A query such as "instructions.md gemini" also finds instructions.md when "gemini" appears in its text.
+            List<FullTextHit> hybridHits = _store.FullTextInFiles(filenameTokenMatches, parsed.NonFilenameTerms, ListDepth);
+            int hybridRank = 0;
+            foreach (FullTextHit hit in hybridHits)
+            {
+                Candidate candidate = Get(hit.FileId);
+                candidate.Kinds |= MatchKind.Name | MatchKind.Words;
+                candidate.Score += NameBonus * 0.5 + 1.0 / (FusionK + ++hybridRank);
+                candidate.Snippet ??= hit.Snippet;
+            }
+        }
         token.ThrowIfCancellationRequested();
 
-        // A single name with a filename match is a lookup, not a request for other senses of that word. Keep
-        // literal content matches, but do not add semantic-only guesses (or load the model for this lookup).
-        bool filenameLookup = terms.Count == 1 && named.Count > 0;
-        // 3. Meaning. Descriptive queries and queries with no matching filename retain semantic retrieval.
+        // A single name with a filename match, or any query naming an explicit file.ext, is a lookup rather than a
+        // request for unrelated semantic guesses. Keep literal name/path/content matches without loading the model.
+        bool filenameLookup = (terms.Count == 1 && named.Count > 0) || parsed.HasFilenameToken;
+        // 3. Meaning. Descriptive queries without an explicit filename token retain semantic retrieval.
         using EmbedderHost.Lease? lease = meaning && !filenameLookup && !parsed.Literal && !parsed.Identifier && vectors.Count > 0 ? _host?.Acquire() : null;
         if (lease is not null)
         {

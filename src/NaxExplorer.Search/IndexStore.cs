@@ -156,21 +156,27 @@ public sealed class IndexStore : IDisposable
         command.ExecuteNonQuery();
     }
 
-    private string? GetMeta(string key)
+    internal string? GetMeta(string key)
     {
-        using var command = _connection.CreateCommand();
-        command.CommandText = "SELECT value FROM meta WHERE key = $key";
-        command.Parameters.AddWithValue("$key", key);
-        return command.ExecuteScalar() as string;
+        lock (_gate)
+        {
+            using var command = _connection.CreateCommand();
+            command.CommandText = "SELECT value FROM meta WHERE key = $key";
+            command.Parameters.AddWithValue("$key", key);
+            return command.ExecuteScalar() as string;
+        }
     }
 
-    private void SetMeta(string key, string value)
+    internal void SetMeta(string key, string value)
     {
-        using var command = _connection.CreateCommand();
-        command.CommandText = "INSERT INTO meta(key, value) VALUES($key, $value) ON CONFLICT(key) DO UPDATE SET value = excluded.value";
-        command.Parameters.AddWithValue("$key", key);
-        command.Parameters.AddWithValue("$value", value);
-        command.ExecuteNonQuery();
+        lock (_gate)
+        {
+            using var command = _connection.CreateCommand();
+            command.CommandText = "INSERT INTO meta(key, value) VALUES($key, $value) ON CONFLICT(key) DO UPDATE SET value = excluded.value";
+            command.Parameters.AddWithValue("$key", key);
+            command.Parameters.AddWithValue("$value", value);
+            command.ExecuteNonQuery();
+        }
     }
 
     /// <summary>Removes everything from the index.</summary>
@@ -286,6 +292,53 @@ public sealed class IndexStore : IDisposable
         }
     }
 
+    /// <summary>Removes text chunks from files that are now tracked by name only, keeping their file rows intact.</summary>
+    public void DowngradeToNameOnly(IEnumerable<long> fileIds)
+    {
+        lock (_gate)
+        {
+            using SqliteTransaction transaction = _connection.BeginTransaction();
+            bool changed = false;
+            using var command = _connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = """
+                DELETE FROM chunk_text WHERE rowid IN (SELECT id FROM chunks WHERE file_id = $id);
+                DELETE FROM chunks WHERE file_id = $id;
+                UPDATE files SET state = 1 WHERE id = $id;
+                """;
+            var idParameter = command.Parameters.Add("$id", SqliteType.Integer);
+            foreach (long id in fileIds)
+            {
+                idParameter.Value = id;
+                command.ExecuteNonQuery();
+                changed = true;
+            }
+            transaction.Commit();
+            if (changed) Interlocked.Increment(ref _version);
+        }
+    }
+
+    /// <summary>Clears semantic vectors for files that should remain full-text searchable without appearing as meaning hits.</summary>
+    public void StripVectors(IEnumerable<long> fileIds)
+    {
+        lock (_gate)
+        {
+            using SqliteTransaction transaction = _connection.BeginTransaction();
+            bool changed = false;
+            using var command = _connection.CreateCommand();
+            command.Transaction = transaction;
+            command.CommandText = "UPDATE chunks SET vector = X'' WHERE file_id = $id AND length(vector) > 0";
+            var idParameter = command.Parameters.Add("$id", SqliteType.Integer);
+            foreach (long id in fileIds)
+            {
+                idParameter.Value = id;
+                if (command.ExecuteNonQuery() > 0) changed = true;
+            }
+            transaction.Commit();
+            if (changed) Interlocked.Increment(ref _version);
+        }
+    }
+
     public void Remove(string path)
     {
         lock (_gate)
@@ -394,18 +447,20 @@ public sealed class IndexStore : IDisposable
     {
         lock (_gate)
         {
+            int dimensions = EmbeddingModel.Dimensions;
             int count;
             using (var counter = _connection.CreateCommand())
             {
-                counter.CommandText = "SELECT count(*) FROM chunks";
+                counter.CommandText = "SELECT count(*) FROM chunks WHERE length(vector) = $dim";
+                counter.Parameters.AddWithValue("$dim", dimensions);
                 count = Convert.ToInt32(counter.ExecuteScalar());
             }
-            int dimensions = EmbeddingModel.Dimensions;
             var chunkIds = new long[count];
             var fileIds = new long[count];
             var data = new sbyte[count * dimensions];
             using var command = _connection.CreateCommand();
-            command.CommandText = "SELECT id, file_id, vector FROM chunks";
+            command.CommandText = "SELECT id, file_id, vector FROM chunks WHERE length(vector) = $dim";
+            command.Parameters.AddWithValue("$dim", dimensions);
             using SqliteDataReader reader = command.ExecuteReader();
             int row = 0;
             while (reader.Read() && row < count)
@@ -462,6 +517,72 @@ public sealed class IndexStore : IDisposable
                 {
                     long fileId = reader.GetInt64(1);
                     if (distinctFiles && !seen.Add(fileId)) continue;
+                    result.Add(new FullTextHit(reader.GetInt64(0), fileId, reader.GetDouble(2), reader.GetString(3)));
+                    if (result.Count >= limit) break;
+                }
+            }
+            catch (SqliteException)
+            {
+                // A query FTS5 cannot parse finds nothing instead of failing the search.
+            }
+            return result;
+        }
+    }
+
+    /// <summary>
+    /// Pieces belonging to the given candidate files that contain every word, best first by BM25. Used when a query
+    /// combines a filename token with content words, such as "instructions.md gemini".
+    /// </summary>
+    public List<FullTextHit> FullTextInFiles(IReadOnlyList<long> fileIds, IReadOnlyList<string> terms, int limit)
+    {
+        if (limit <= 0 || fileIds.Count == 0) return [];
+        string? match = BuildMatch(terms, anyWord: false);
+        if (match is null) return [];
+        lock (_gate)
+        {
+            var result = new List<FullTextHit>();
+            var seen = new HashSet<long>();
+            using var command = _connection.CreateCommand();
+            HashSet<long>? allowed = null;
+            if (fileIds.Count <= 200)
+            {
+                var placeholders = new string[fileIds.Count];
+                for (int i = 0; i < fileIds.Count; i++)
+                {
+                    string name = $"$f{i}";
+                    placeholders[i] = name;
+                    command.Parameters.AddWithValue(name, fileIds[i]);
+                }
+                command.CommandText = $"""
+                    SELECT chunk_text.rowid, chunks.file_id, bm25(chunk_text), snippet(chunk_text, 0, $start, $end, '…', 16)
+                    FROM chunk_text JOIN chunks ON chunks.id = chunk_text.rowid
+                    WHERE chunk_text MATCH $match AND chunks.file_id IN ({string.Join(',', placeholders)})
+                    ORDER BY bm25(chunk_text)
+                    """;
+            }
+            else
+            {
+                // For large candidate sets, stream FTS5 results in global BM25 order without pre-truncating and filter
+                // to the allowed file IDs in memory so exact BM25 ranking is preserved across arbitrarily many files.
+                allowed = new HashSet<long>(fileIds);
+                command.CommandText = """
+                    SELECT chunk_text.rowid, chunks.file_id, bm25(chunk_text), snippet(chunk_text, 0, $start, $end, '…', 16)
+                    FROM chunk_text JOIN chunks ON chunks.id = chunk_text.rowid
+                    WHERE chunk_text MATCH $match
+                    ORDER BY bm25(chunk_text)
+                    """;
+            }
+            command.Parameters.AddWithValue("$match", match);
+            command.Parameters.AddWithValue("$start", MarkStart.ToString());
+            command.Parameters.AddWithValue("$end", MarkEnd.ToString());
+            try
+            {
+                using SqliteDataReader reader = command.ExecuteReader();
+                while (reader.Read())
+                {
+                    long fileId = reader.GetInt64(1);
+                    if (allowed is not null && !allowed.Contains(fileId)) continue;
+                    if (!seen.Add(fileId)) continue;
                     result.Add(new FullTextHit(reader.GetInt64(0), fileId, reader.GetDouble(2), reader.GetString(3)));
                     if (result.Count >= limit) break;
                 }

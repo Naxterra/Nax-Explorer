@@ -82,6 +82,27 @@ public sealed class NameMatcher
         }
         return true;
     }
+
+    /// <summary>
+    /// Matches a file name alone, or a multi-word query split across the file's own name and its folder path.
+    /// The file name itself must match at least one word so folder names alone never match every file inside.
+    /// </summary>
+    public bool MatchesPath(ReadOnlySpan<char> name, ReadOnlySpan<char> searchableDirectory)
+    {
+        if (Matches(name)) return true;
+        if (_patterns.Length > 0 || _terms.Length < 2 || searchableDirectory.IsEmpty) return false;
+        bool nameMatched = false;
+        foreach (string term in _terms)
+        {
+            if (name.IndexOf(term, StringComparison.OrdinalIgnoreCase) >= 0)
+            {
+                nameMatched = true;
+                continue;
+            }
+            if (searchableDirectory.IndexOf(term, StringComparison.OrdinalIgnoreCase) < 0) return false;
+        }
+        return nameMatched;
+    }
 }
 
 /// <summary>
@@ -274,15 +295,30 @@ public static class LiveSearch
                     ShouldRecursePredicate = (ref FileSystemEntry entry) =>
                         CloudFiles.CanEnterFolder(entry.ToFullPath(), entry.Attributes) && DirectoryReader.IsVisible(entry.Attributes, listing),
                 };
+                string trimmedRoot = request.Root.TrimEnd('\\', '/');
+                string rootName = trimmedRoot.Length > 2 ? Path.GetFileName(trimmedRoot) : "";
                 foreach (FileEntry entry in entries)
                 {
                     stop.Token.ThrowIfCancellationRequested();
                     if (entry.IsContainer) counters.AddFolder();
                     else counters.AddFile();
-                    if (searchNames && names.Matches(entry.Name))
+                    if (searchNames)
                     {
-                        Report(new SearchHit(entry, null, NameMatched: true, ContentMatched: false));
-                        continue;
+                        bool matched = names.Matches(entry.Name);
+                        if (!matched && request.Recursive)
+                        {
+                            string? directory = Path.GetDirectoryName(entry.FullPath);
+                            if (!string.IsNullOrEmpty(directory))
+                            {
+                                string searchableDir = RelativeSearchDirectory(directory, trimmedRoot, rootName);
+                                matched = names.MatchesPath(entry.Name, searchableDir);
+                            }
+                        }
+                        if (matched)
+                        {
+                            Report(new SearchHit(entry, null, NameMatched: true, ContentMatched: false));
+                            continue;
+                        }
                     }
                     // A cloud file that lives only online would be downloaded just to be searched, so only its name counts.
                     if (searchContents && !entry.IsContainer && !entry.IsOnlineOnly) await queue.Writer.WriteAsync(entry, stop.Token);
@@ -321,5 +357,17 @@ public static class LiveSearch
             }, CancellationToken.None));
         }
         await Task.WhenAll(tasks).ConfigureAwait(false);
+    }
+
+    private static string RelativeSearchDirectory(string directory, string trimmedRoot, string rootName)
+    {
+        if (trimmedRoot.Length <= 2) return directory;
+        if (directory.Equals(trimmedRoot, StringComparison.OrdinalIgnoreCase)) return rootName;
+        if (directory.StartsWith(trimmedRoot + "\\", StringComparison.OrdinalIgnoreCase))
+        {
+            string relative = directory[(trimmedRoot.Length + 1)..];
+            return rootName.Length > 0 ? rootName + "\\" + relative : relative;
+        }
+        return directory;
     }
 }

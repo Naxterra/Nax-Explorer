@@ -54,6 +54,29 @@ internal static class ExtractionTests
             Check.That(text.Contains("Fish & Chips") && !text.Contains("color") && !text.Contains("var x"), $"unexpected text: {text}");
         });
 
+        yield return ("truncated_html_script_and_comments_do_not_leak_code", "Unclosed script, style and comment blocks left by size truncation are stripped instead of leaking minified code.", () =>
+        {
+            string truncatedScript = "<html><body><p>Visible heading</p><script type=\"module\">throw new Error('minified');const a=()=>({b:1});";
+            string scriptText = TextExtractor.HtmlToText(truncatedScript);
+            Check.That(scriptText.Contains("Visible heading") && !scriptText.Contains("minified") && !scriptText.Contains("Error"), $"leaked script: {scriptText}");
+
+            string truncatedStyle = "<p>Body text</p><style>.huge{color:red;";
+            string styleText = TextExtractor.HtmlToText(truncatedStyle);
+            Check.That(styleText.Contains("Body text") && !styleText.Contains("color"), $"leaked style: {styleText}");
+
+            string truncatedComment = "<p>Note</p><!-- hidden comment without close";
+            string commentText = TextExtractor.HtmlToText(truncatedComment);
+            Check.That(commentText.Contains("Note") && !commentText.Contains("hidden"), $"leaked comment: {commentText}");
+
+            string scriptMentionInComment = "<!-- TODO: inject <script> here --><p>Quarterly report</p>";
+            string afterComment = TextExtractor.HtmlToText(scriptMentionInComment);
+            Check.That(afterComment.Contains("Quarterly report") && !afterComment.Contains("TODO"), $"comment mentioning script dropped body: {afterComment}");
+
+            string commentInsideScript = "<script>/* <!-- unclosed comment inside script */ var x=1;</script><p>Visible after script</p>";
+            string afterScript = TextExtractor.HtmlToText(commentInsideScript);
+            Check.That(afterScript.Contains("Visible after script") && !afterScript.Contains("var x"), $"comment inside script dropped body: {afterScript}");
+        });
+
         yield return ("damaged_documents_have_no_text_instead_of_failing", "A .docx or .pdf that is not a valid file gives no text and no error.", () =>
         {
             string folder = Fixtures.TempFolder("broken");

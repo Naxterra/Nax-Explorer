@@ -8,8 +8,14 @@ namespace NaxExplorer.Search;
 /// <summary>Which folders and files the index reads.</summary>
 public static class IndexRules
 {
-    /// <summary>Plain text files larger than this are recorded by name only; they are usually logs or data dumps.</summary>
-    public const long MaxPlainBytes = 20L * 1024 * 1024;
+    /// <summary>Incremented when indexing or semantic eligibility rules change so existing indexes clean up in place.</summary>
+    public const int RulesVersion = 2;
+
+    /// <summary>Plain text and HTML files larger than this are recorded by name only; they are usually logs, bundles or data dumps.</summary>
+    public const long MaxPlainBytes = 2L * 1024 * 1024;
+
+    /// <summary>Structured data and log files larger than this are recorded by name only.</summary>
+    public const long MaxStructuredBytes = 512L * 1024;
 
     /// <summary>Documents larger than this are recorded by name only.</summary>
     public const long MaxDocumentBytes = 100L * 1024 * 1024;
@@ -21,6 +27,37 @@ public static class IndexRules
     {
         "node_modules", ".git", ".svn", ".hg", ".vs", ".idea", ".vscode", "__pycache__", ".venv", "venv", ".tox", ".cache",
         ".gradle", ".nuget", "$RECYCLE.BIN", "System Volume Information", ".mypy_cache", ".pytest_cache", ".next", ".angular",
+    };
+
+    private static readonly HashSet<string> SkippedTextFiles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "package-lock.json", "yarn.lock", "pnpm-lock.yaml", "composer.lock", "cargo.lock", "poetry.lock",
+        "packages.lock.json", "project.assets.json", "bun.lock", "bun.lockb",
+    };
+
+    private static readonly HashSet<string> StructuredDataExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".json", ".jsonc", ".xml", ".csv", ".tsv", ".log", ".vtt", ".srt", ".sub",
+    };
+
+    /// <summary>
+    /// Extensions kept searchable by filename and exact words (FTS5) without semantic vectors, because machine data,
+    /// configs, build manifests, stylesheets and bundled scripts rarely answer natural-language meaning queries.
+    /// </summary>
+    private static readonly HashSet<string> NoMeaningExtensions = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ".json", ".jsonc", ".xml", ".csv", ".tsv", ".log", ".vtt", ".srt", ".sub",
+        ".ini", ".cfg", ".conf", ".config", ".toml", ".yaml", ".yml", ".properties", ".env",
+        ".gitignore", ".gitattributes", ".editorconfig", ".reg", ".inf",
+        ".csproj", ".vbproj", ".fsproj", ".props", ".targets", ".sln", ".slnx", ".resx", ".resw",
+        ".css", ".scss", ".sass", ".less", ".mjs", ".cjs", ".pm",
+    };
+
+    private static readonly HashSet<string> NoMeaningNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "license", "license.txt", "license.md",
+        "third_party_notices.txt", "third-party-notices.txt", "third_party_notices.md", "third-party-notices.md",
+        "notice.txt", "notice.md", "copying", "copying.txt", "patents.txt",
     };
 
     public static bool SkipFolder(string name, FileAttributes attributes) =>
@@ -43,16 +80,72 @@ public static class IndexRules
         // Cloud files that are not on the disk would be downloaded just to be read.
         || CloudFiles.IsOnlineOnly(attributes);
 
+    private static bool IsMinifiedFileName(string fileName) =>
+        fileName.EndsWith(".min.js", StringComparison.OrdinalIgnoreCase)
+        || fileName.EndsWith(".min.mjs", StringComparison.OrdinalIgnoreCase)
+        || fileName.EndsWith(".min.cjs", StringComparison.OrdinalIgnoreCase)
+        || fileName.EndsWith(".min.css", StringComparison.OrdinalIgnoreCase)
+        || fileName.EndsWith(".bundle.js", StringComparison.OrdinalIgnoreCase)
+        || fileName.EndsWith(".chunk.js", StringComparison.OrdinalIgnoreCase);
+
     /// <summary>True when the text of the file is read; otherwise only its name is recorded.</summary>
     public static bool ReadsText(string path, long size)
     {
-        TextFormat format = TextExtractor.FormatOf(System.IO.Path.GetExtension(path));
+        string fileName = System.IO.Path.GetFileName(path);
+        if (SkippedTextFiles.Contains(fileName) || IsMinifiedFileName(fileName)) return false;
+        string extension = System.IO.Path.GetExtension(path);
+        if (StructuredDataExtensions.Contains(extension)) return size <= MaxStructuredBytes;
+        TextFormat format = TextExtractor.FormatOf(extension);
         return format switch
         {
             TextFormat.None => false,
             TextFormat.Plain or TextFormat.Html or TextFormat.Rtf => size <= MaxPlainBytes,
             _ => size <= MaxDocumentBytes,
         };
+    }
+
+    /// <summary>True when a readable file should also receive semantic vectors for meaning search.</summary>
+    public static bool EmbedsMeaning(string path)
+    {
+        string fileName = System.IO.Path.GetFileName(path);
+        if (NoMeaningNames.Contains(fileName)) return false;
+        string extension = System.IO.Path.GetExtension(path);
+        return !NoMeaningExtensions.Contains(extension);
+    }
+
+    /// <summary>
+    /// Detects minified scripts, single-line JSON dumps and dense encoded blobs in plain or HTML text so they stay
+    /// name-only instead of flooding full-text and vector indexes with hundreds of noisy chunks.
+    /// </summary>
+    public static bool LooksMinifiedOrGenerated(string text)
+    {
+        if (text.Length < 2048) return false;
+        int sampleLength = Math.Min(text.Length, 16_384);
+        int whitespace = 0;
+        int newlines = 0;
+        int currentToken = 0;
+        int longestToken = 0;
+        for (int i = 0; i < sampleLength; i++)
+        {
+            char c = text[i];
+            if (c == '\n') newlines++;
+            if (char.IsWhiteSpace(c))
+            {
+                whitespace++;
+                if (currentToken > longestToken) longestToken = currentToken;
+                currentToken = 0;
+            }
+            else
+            {
+                currentToken++;
+            }
+        }
+        if (currentToken > longestToken) longestToken = currentToken;
+        double whitespaceRatio = (double)whitespace / sampleLength;
+        double averageLineLength = (double)sampleLength / (newlines + 1);
+        if (whitespaceRatio < 0.03) return true;
+        if (averageLineLength > 500 && whitespaceRatio < 0.08) return true;
+        return longestToken > 512 && whitespaceRatio < 0.06;
     }
 }
 
@@ -303,6 +396,8 @@ public sealed class Indexer : IDisposable
     private volatile bool _rescan;
     private IReadOnlyList<string> _roots = [];
     private long _rootsVersion;
+    private bool _pendingRulesCommit;
+    private long _pendingRulesGeneration;
 
     /// <summary>Completes only after the worker has stopped using its database and model.</summary>
     public Task Completion => _completed.Task;
@@ -358,6 +453,7 @@ public sealed class Indexer : IDisposable
             if (_stopping) return;
             _roots = existing;
             _rootsVersion++;
+            _pendingRulesCommit = false;
             _queue.Clear();
             _queued.Clear();
             _changed.Clear();
@@ -472,6 +568,7 @@ public sealed class Indexer : IDisposable
                 TakeSettledChanges();
                 if (QueueCount == 0)
                 {
+                    CommitPendingRulesIfDrained();
                     Report(IndexerPhase.Idle, null, null, force: _status.Phase != IndexerPhase.Idle);
                     // Power and foreground changes do not produce file events. Keep pause status current even
                     // with an empty queue, rather than waiting thirty seconds for the next idle wake-up.
@@ -554,10 +651,14 @@ public sealed class Indexer : IDisposable
         long generation;
         lock (_gate) { roots = _roots; generation = _rootsVersion; }
         Report(IndexerPhase.Scanning, null, null, force: true);
+        bool rulesUpgraded = _store.GetMeta("rules") != IndexRules.RulesVersion.ToString();
         Dictionary<string, KnownFile> known = _store.KnownFiles();
         var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var work = new List<WorkItem>();
         var names = new List<(string, long, long)>();
+        var downgradeIds = new List<long>();
+        var stripVectorIds = new List<long>();
+        var upgradeReindexCount = 0;
         foreach (string root in roots)
         {
             foreach (FileEntry entry in Walk(root))
@@ -565,7 +666,11 @@ public sealed class Indexer : IDisposable
                 if (!WaitForResume() || _rescan) return;
                 lock (_gate) { if (_stopping || generation != _rootsVersion) return; }
                 seen.Add(entry.FullPath);
-                Consider(entry, known.GetValueOrDefault(entry.FullPath), work, names);
+                int beforeWork = work.Count;
+                KnownFile? existing = known.GetValueOrDefault(entry.FullPath);
+                Consider(entry, existing, work, names, downgradeIds, stripVectorIds, rulesUpgraded);
+                if (rulesUpgraded && work.Count > beforeWork && existing is not null && existing.Size == entry.Size && existing.Modified == entry.ModifiedUtc.Ticks)
+                    upgradeReindexCount++;
                 if (names.Count >= 2000)
                 {
                     if (!WaitForResume()) return;
@@ -584,20 +689,79 @@ public sealed class Indexer : IDisposable
         {
             if (_stopping || generation != _rootsVersion) return;
             _store.SaveNamesOnly(names);
+            if (downgradeIds.Count > 0) _store.DowngradeToNameOnly(downgradeIds);
+            if (stripVectorIds.Count > 0) _store.StripVectors(stripVectorIds);
             _store.Remove(known.Where(k => !seen.Contains(k.Key)).Select(k => k.Value.Id).ToList());
+            if (rulesUpgraded)
+            {
+                if (upgradeReindexCount == 0)
+                {
+                    _store.SetMeta("rules", IndexRules.RulesVersion.ToString());
+                    _pendingRulesCommit = false;
+                }
+                else
+                {
+                    // Defer persisting rules_version until queued upgrade re-extractions drain cleanly.
+                    _pendingRulesCommit = true;
+                    _pendingRulesGeneration = generation;
+                }
+            }
             // The most recently changed documents are read first.
             foreach (WorkItem item in work.OrderByDescending(w => w.Modified)) Enqueue(item, first: false);
         }
         Report(IndexerPhase.Scanning, null, null, force: true);
     }
 
-    private static void Consider(FileEntry entry, KnownFile? known, List<WorkItem> work, List<(string, long, long)> names)
+    private void CommitPendingRulesIfDrained()
+    {
+        lock (_gate)
+        {
+            if (!_pendingRulesCommit || _stopping || _rescan || _queue.Count > 0 || _pendingRulesGeneration != _rootsVersion) return;
+            _store.SetMeta("rules", IndexRules.RulesVersion.ToString());
+            _pendingRulesCommit = false;
+        }
+    }
+
+    private static void Consider(
+        FileEntry entry,
+        KnownFile? known,
+        List<WorkItem> work,
+        List<(string, long, long)> names,
+        List<long>? downgradeIds = null,
+        List<long>? stripVectorIds = null,
+        bool rulesUpgraded = false)
     {
         long modified = entry.ModifiedUtc.Ticks;
+        bool readsText = IndexRules.ReadsText(entry.FullPath, entry.Size);
         bool unchanged = known is not null && known.Size == entry.Size && known.Modified == modified;
-        if (unchanged) return;
-        if (IndexRules.ReadsText(entry.FullPath, entry.Size)) work.Add(new WorkItem(entry.FullPath, entry.Size, modified));
-        else names.Add((entry.FullPath, entry.Size, modified));
+        if (unchanged)
+        {
+            if (known!.State == FileState.Indexed)
+            {
+                if (!readsText)
+                {
+                    downgradeIds?.Add(known.Id);
+                }
+                else if (rulesUpgraded)
+                {
+                    if (!IndexRules.EmbedsMeaning(entry.FullPath))
+                    {
+                        stripVectorIds?.Add(known.Id);
+                    }
+                    else if (TextExtractor.FormatOf(Path.GetExtension(entry.FullPath)) == TextFormat.Html)
+                    {
+                        work.Add(new WorkItem(entry.FullPath, entry.Size, modified));
+                    }
+                }
+            }
+            return;
+        }
+        if (readsText) work.Add(new WorkItem(entry.FullPath, entry.Size, modified));
+        else
+        {
+            if (known is { State: FileState.Indexed }) downgradeIds?.Add(known.Id);
+            names.Add((entry.FullPath, entry.Size, modified));
+        }
     }
 
     private static IEnumerable<FileEntry> Walk(string root)
@@ -658,16 +822,18 @@ public sealed class Indexer : IDisposable
                 // A new or renamed folder: everything in it is looked at.
                 var names = new List<(string, long, long)>();
                 var work = new List<WorkItem>();
+                var downgradeIds = new List<long>();
                 foreach (FileEntry entry in Walk(path))
                 {
                     if (!WaitForResume()) return;
-                    Consider(entry, _store.Find(entry.FullPath), work, names);
+                    Consider(entry, _store.Find(entry.FullPath), work, names, downgradeIds);
                 }
                 if (!WaitForResume()) return;
                 lock (_gate)
                 {
                     if (_stopping || generation != _rootsVersion) return;
                     _store.SaveNamesOnly(names);
+                    if (downgradeIds.Count > 0) _store.DowngradeToNameOnly(downgradeIds);
                     foreach (WorkItem item in work) Enqueue(item, first: true);
                 }
                 continue;
@@ -682,11 +848,13 @@ public sealed class Indexer : IDisposable
             }
             var fileWork = new List<WorkItem>();
             var fileNames = new List<(string, long, long)>();
-            Consider(file, _store.Find(file.FullPath), fileWork, fileNames);
+            var fileDowngrade = new List<long>();
+            Consider(file, _store.Find(file.FullPath), fileWork, fileNames, fileDowngrade);
             lock (_gate)
             {
                 if (_stopping || generation != _rootsVersion) return;
                 _store.SaveNamesOnly(fileNames);
+                if (fileDowngrade.Count > 0) _store.DowngradeToNameOnly(fileDowngrade);
                 foreach (WorkItem item in fileWork) Enqueue(item, first: true);
             }
         }
@@ -697,14 +865,16 @@ public sealed class Indexer : IDisposable
     {
         long generation;
         lock (_gate) generation = _rootsVersion;
-        var prepared = new List<(WorkItem Item, List<string> Chunks, string Title)>();
+        var prepared = new List<(WorkItem Item, List<string> Chunks, string Title, string FileName, bool EmbedMeaning)>();
         int pieces = 0;
         while (pieces < BatchChunks && WaitForResume() && Dequeue() is { } item)
         {
             if (!Current(item.Path, generation)) continue;
             Report(IndexerPhase.Indexing, item.Path, null);
             string? text = TextExtractor.Extract(item.Path, IndexRules.MaxChars, token: _stop.Token);
-            if (text is null || string.IsNullOrWhiteSpace(text))
+            TextFormat format = TextExtractor.FormatOf(Path.GetExtension(item.Path));
+            bool skipAsMinified = text is not null && format is TextFormat.Plain or TextFormat.Html && IndexRules.LooksMinifiedOrGenerated(text);
+            if (text is null || string.IsNullOrWhiteSpace(text) || skipAsMinified)
             {
                 if (!WaitForResume()) return;
                 lock (_gate)
@@ -714,25 +884,29 @@ public sealed class Indexer : IDisposable
                 continue;
             }
             List<string> chunks = Chunker.Split(text);
+            string fileName = Path.GetFileName(item.Path);
             string title = Path.GetFileNameWithoutExtension(item.Path);
-            prepared.Add((item, chunks, title));
+            bool embedMeaning = IndexRules.EmbedsMeaning(item.Path);
+            prepared.Add((item, chunks, title, fileName, embedMeaning));
             pieces += chunks.Count;
         }
         if (prepared.Count == 0 || !WaitForResume()) return;
         lock (_gate) { if (_stopping || generation != _rootsVersion) return; }
 
         var inputs = new List<string>(pieces);
-        foreach (var (_, chunks, title) in prepared)
+        foreach (var (_, chunks, title, _, embedMeaning) in prepared)
         {
+            if (!embedMeaning) continue;
             foreach (string chunk in chunks) inputs.Add("passage: " + title + "\n" + chunk);
         }
-        float[][] vectors;
-        using (EmbedderHost.Lease lease = _host.Acquire())
+        float[][] vectors = [];
+        if (inputs.Count > 0)
         {
+            using EmbedderHost.Lease lease = _host.Acquire();
             vectors = lease.Embedder.Embed(inputs, _stop.Token);
         }
         int next = 0;
-        foreach (var (item, chunks, title) in prepared)
+        foreach (var (item, chunks, _, fileName, embedMeaning) in prepared)
         {
             // Power can change during a native model call. Retain its results in memory until indexing may
             // resume instead of committing them to the database after the pause condition became active.
@@ -740,9 +914,10 @@ public sealed class Indexer : IDisposable
             var stored = new List<StoredChunk>(chunks.Count);
             for (int i = 0; i < chunks.Count; i++)
             {
-                // The file name is part of the first piece's text, so exact words also find it there.
-                string body = i == 0 ? title + "\n" + chunks[i] : chunks[i];
-                stored.Add(new StoredChunk(body, VectorMath.Quantize(vectors[next++])));
+                // Include the full file name (with extension) in the first piece so exact-word queries can match it too.
+                string body = i == 0 ? fileName + "\n" + chunks[i] : chunks[i];
+                sbyte[] vector = embedMeaning ? VectorMath.Quantize(vectors[next++]) : [];
+                stored.Add(new StoredChunk(body, vector));
             }
             lock (_gate)
             {

@@ -57,6 +57,38 @@ internal static class SearchServiceTests
                 DataFolders.Root = originalRoot;
             }
         });
+
+        yield return ("partial_coverage_folder_defaults_to_exact_while_full_and_this_pc_default_to_smart", "Partially indexed parent folders default to Exact live search while fully indexed folders and This PC default to Smart search.", () =>
+        {
+            RequireModel();
+            string parent = Fixtures.TempFolder("coverage-parent");
+            string indexed = Directory.CreateDirectory(Path.Combine(parent, "indexed")).FullName;
+            string nested = Directory.CreateDirectory(Path.Combine(indexed, "nested")).FullName;
+            string sibling = Directory.CreateDirectory(Path.Combine(parent, "unindexed")).FullName;
+            var scheduler = new QueuedScheduler();
+            using var service = new SearchService(scheduler);
+            service.Start(new AppSettings { AiSearch = true, IndexedFolders = [indexed], PauseIndexingInFullScreen = false, PauseIndexingOnBattery = false });
+            string originalRoot = DataFolders.Root;
+            try
+            {
+                DataFolders.Root = Fixtures.TempFolder("coverage-data");
+                scheduler.RunNext();
+                Check.Equal(Coverage.Partial, service.CoverageOf(parent));
+                Check.That(!service.DefaultSmartFor(parent), "partially covered folder must default to Exact");
+                Check.Equal(Coverage.Full, service.CoverageOf(indexed));
+                Check.That(service.DefaultSmartFor(indexed), "indexed root must default to Smart");
+                Check.That(service.DefaultSmartFor(nested), "subfolder of indexed root must default to Smart");
+                Check.Equal(Coverage.None, service.CoverageOf(sibling));
+                Check.That(!service.DefaultSmartFor(sibling), "uncovered folder must default to Exact");
+                Check.That(service.DefaultSmartFor(PathTools.ThisPc), "This PC must default to Smart when roots exist");
+            }
+            finally
+            {
+                service.Stop();
+                service.ShutdownCompletion.GetAwaiter().GetResult();
+                DataFolders.Root = originalRoot;
+            }
+        });
     }
 
     private static void RequireModel()
