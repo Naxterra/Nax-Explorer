@@ -28,6 +28,12 @@ public sealed class NavigationHistory
         Current = location;
     }
 
+    /// <summary>Updates the current entry in place when a location resolves to its backed target.</summary>
+    public void ReplaceCurrent(string location)
+    {
+        if (Current is not null) Current = location;
+    }
+
     public string? GoBack()
     {
         if (_back.Count == 0) return null;

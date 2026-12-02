@@ -449,7 +449,7 @@ public sealed partial class MainWindow : Window
         string name = _active.IsSearchOpen ? Loc.T("SearchResults") : FilePane.PlaceName(location);
         Title = $"{name} - Nax Explorer";
         // Written with the names Windows shows, as C:\Benutzer\Anna; the names come from the cache the address bar fills.
-        TitleLocation.Text = PathTools.IsThisPc(location) ? Loc.T("ThisPC") : ShellNames.KnownPath(location);
+        TitleLocation.Text = PathTools.IsThisPc(location) ? Loc.T("ThisPC") : ShellNames.KnownPath(CompressedFolders.LogicalLocation(location));
     }
 
     /// <summary>Refreshes every pane that shows a folder, for example after files were copied into it.</summary>
@@ -1477,6 +1477,11 @@ public sealed partial class MainWindow : Window
     internal async Task<bool> TransferAsync(IReadOnlyList<string> paths, string target, bool move)
     {
         if (paths.Count == 0) return false;
+        if (move && paths.Any(CompressedFolders.IsStagedLocation))
+        {
+            ShowMessage(Loc.T("NestedArchiveReadOnly"), InfoBarSeverity.Informational);
+            return false;
+        }
         string[] destinationItems = DestinationItemPaths(paths, target);
         IReadOnlyList<string> writePaths = move ? [.. paths, .. destinationItems] : destinationItems;
         IReadOnlyList<string>? readPaths = move ? null : paths;
@@ -1533,7 +1538,9 @@ public sealed partial class MainWindow : Window
                         // ZIP namespace views have no filesystem watcher. A move changes their listings and archive metadata.
                         foreach (MainWindow window in App.Instance!.Windows)
                             foreach (FilePane pane in new[] { window.LeftPane, window.RightPane })
-                                if (CompressedFolders.TrySplit(pane.Location, out string shown, out _) && PathTools.SameLocation(shown, archive)) pane.ScheduleRefresh();
+                                if (CompressedFolders.TrySplit(pane.Location, out string shown, out _)
+                                    && PathTools.SameLocation(CompressedFolders.OriginalArchive(shown), CompressedFolders.OriginalArchive(archive)))
+                                    pane.ScheduleRefresh();
                         if (Path.GetDirectoryName(archive) is { } parent) RefreshPanesShowing(parent);
                     }
                 }
@@ -1566,6 +1573,11 @@ public sealed partial class MainWindow : Window
     internal async Task<bool> DeleteAsync(IReadOnlyList<string> paths, bool permanently)
     {
         if (paths.Count == 0) return false;
+        if (paths.Any(CompressedFolders.IsStagedLocation))
+        {
+            ShowMessage(Loc.T("NestedArchiveReadOnly"), InfoBarSeverity.Informational);
+            return false;
+        }
         if (!TryBeginActiveMutation(paths, out ActiveMutationLease? lease))
         {
             ShowMessage(Loc.T("OperationAlreadyRunning"), InfoBarSeverity.Informational);
@@ -1650,7 +1662,9 @@ public sealed partial class MainWindow : Window
             ForgetFolderSizes(new[] { archive }, withContents: false);
             foreach (MainWindow window in App.Instance!.Windows)
                 foreach (FilePane pane in new[] { window.LeftPane, window.RightPane })
-                    if (CompressedFolders.TrySplit(pane.Location, out string shown, out _) && PathTools.SameLocation(shown, archive)) pane.ScheduleRefresh();
+                    if (CompressedFolders.TrySplit(pane.Location, out string shown, out _)
+                        && PathTools.SameLocation(CompressedFolders.OriginalArchive(shown), CompressedFolders.OriginalArchive(archive)))
+                        pane.ScheduleRefresh();
             if (Path.GetDirectoryName(archive) is { } parent) RefreshPanesShowing(parent);
         }
     }

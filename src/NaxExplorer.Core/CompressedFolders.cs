@@ -64,6 +64,43 @@ public static class CompressedFolders
             || item.FullName.Replace('\\', '/').StartsWith(entry + "/", StringComparison.OrdinalIgnoreCase));
     }
 
+    private const int MaxNestedZipDepth = 16;
+
+    private sealed record StagedArchiveKey(string OuterArchive, long OuterWriteTicks, long OuterLength, string Entry, string TempRoot);
+
+    private sealed record StagedArchiveInfo(string StagedPath, string OriginLocation, string ParentLocation, string RootArchive, string LogicalParsingPath);
+
+    private sealed class StagedArchiveKeyComparer : IEqualityComparer<StagedArchiveKey>
+    {
+        public static readonly StagedArchiveKeyComparer Instance = new();
+
+        public bool Equals(StagedArchiveKey? x, StagedArchiveKey? y)
+        {
+            if (ReferenceEquals(x, y)) return true;
+            if (x is null || y is null) return false;
+            return x.OuterWriteTicks == y.OuterWriteTicks
+                && x.OuterLength == y.OuterLength
+                && string.Equals(x.OuterArchive, y.OuterArchive, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(x.Entry, y.Entry, StringComparison.OrdinalIgnoreCase)
+                && string.Equals(x.TempRoot, y.TempRoot, StringComparison.OrdinalIgnoreCase);
+        }
+
+        public int GetHashCode(StagedArchiveKey obj)
+        {
+            var hash = new HashCode();
+            hash.Add(obj.OuterArchive, StringComparer.OrdinalIgnoreCase);
+            hash.Add(obj.OuterWriteTicks);
+            hash.Add(obj.OuterLength);
+            hash.Add(obj.Entry, StringComparer.OrdinalIgnoreCase);
+            hash.Add(obj.TempRoot, StringComparer.OrdinalIgnoreCase);
+            return hash.ToHashCode();
+        }
+    }
+
+    private static readonly Lock StagedGate = new();
+    private static readonly Dictionary<StagedArchiveKey, StagedArchiveInfo> StagedByKey = new(StagedArchiveKeyComparer.Instance);
+    private static readonly Dictionary<string, StagedArchiveInfo> StagedByPath = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Folder under the user's temporary directory where opened ZIP entries are staged.</summary>
     public static string DefaultTempRoot => Path.Combine(Path.GetTempPath(), "Nax-Explorer", "zip-open");
 
@@ -104,12 +141,233 @@ public static class CompressedFolders
     {
         stagedPath = "";
         if (!TrySplit(location, out string archive, out string entry) || entry.Length == 0) return false;
+        string root = string.IsNullOrWhiteSpace(tempRoot) ? DefaultTempRoot : tempRoot;
+        return TryExtractEntryToTemp(archive, entry, root, out stagedPath, CancellationToken.None);
+    }
+
+    /// <summary>
+    /// Resolves a location pointing to or inside one or more nested ZIP file entries by staging each nested archive
+    /// into a cached read-only temporary file under <paramref name="tempRoot"/> (or <see cref="DefaultTempRoot"/>).
+    /// Returns false when <paramref name="location"/> does not traverse a nested ZIP file entry or cannot be staged.
+    /// </summary>
+    public static bool TryResolveNestedLocation(string location, out string resolvedLocation, string? tempRoot = null, CancellationToken token = default)
+    {
+        resolvedLocation = "";
+        if (string.IsNullOrWhiteSpace(location)) return false;
+        string parsing = PathTools.ParsingName(location).Replace('/', '\\');
+        if (!Path.IsPathFullyQualified(parsing)) return false;
+
+        if (!TryFindExistingOuterArchive(parsing, out string currentArchive, out string remaining) || remaining.Length == 0)
+            return false;
+
+        string root = Path.GetFullPath(string.IsNullOrWhiteSpace(tempRoot) ? DefaultTempRoot : tempRoot);
+        bool stagedAny = false;
+        for (int depth = 0; depth < MaxNestedZipDepth && remaining.Length > 0; depth++)
+        {
+            token.ThrowIfCancellationRequested();
+            bool matchedLevel = false;
+            int search = 0;
+            while ((search = remaining.IndexOf(".zip", search, StringComparison.OrdinalIgnoreCase)) >= 0)
+            {
+                int end = search + 4;
+                if (end == remaining.Length || remaining[end] == '/')
+                {
+                    string candidate = remaining[..end];
+                    if (TryStageNestedArchive(currentArchive, candidate, root, out string stagedArchive, token))
+                    {
+                        stagedAny = true;
+                        matchedLevel = true;
+                        currentArchive = stagedArchive;
+                        remaining = remaining[end..].TrimStart('/');
+                        break;
+                    }
+                }
+                search = end;
+            }
+            if (!matchedLevel) break;
+        }
+
+        if (!stagedAny) return false;
+        if (remaining.Length > 0)
+        {
+            if (!HasValidEntrySegments(remaining)) return false;
+            if (!AllRemainingZipSegmentsAreDirectories(currentArchive, remaining)) return false;
+        }
+        resolvedLocation = remaining.Length == 0
+            ? Location(currentArchive)
+            : Location(currentArchive + "\\" + remaining.Replace('/', '\\'));
+        return true;
+    }
+
+    /// <summary>True when <paramref name="location"/> points to or inside a staged temporary nested ZIP copy.</summary>
+    public static bool IsStagedLocation(string location)
+    {
+        if (!TrySplit(location, out string archive, out _)) return false;
+        string fullArchive;
+        try { fullArchive = Path.GetFullPath(archive); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return false; }
+        lock (StagedGate)
+        {
+            if (StagedByPath.ContainsKey(fullArchive)) return true;
+        }
+        string defaultRoot = Path.GetFullPath(DefaultTempRoot).TrimEnd('\\') + "\\";
+        return fullArchive.StartsWith(defaultRoot, StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>
+    /// For the root of a staged nested ZIP archive, returns the shell location of its containing parent and the entry
+    /// location inside that parent so Up navigation returns to the outer archive and selects the nested ZIP.
+    /// </summary>
+    public static bool TryGetStagedArchiveParent(string location, out string parentLocation, out string originLocation)
+    {
+        parentLocation = originLocation = "";
+        if (!TrySplit(location, out string archive, out string entry) || entry.Length > 0) return false;
+        if (!TryGetStagedInfo(archive, out StagedArchiveInfo? info)) return false;
+        parentLocation = info.ParentLocation;
+        originLocation = info.OriginLocation;
+        return true;
+    }
+
+    /// <summary>For the root of a staged nested ZIP archive, returns its entry location inside the outer archive.</summary>
+    public static bool TryGetStagedArchiveOrigin(string location, out string originLocation) =>
+        TryGetStagedArchiveParent(location, out _, out originLocation);
+
+    /// <summary>Resolves a staged nested archive path back to the real outermost ZIP file on disk.</summary>
+    public static string OriginalArchive(string archivePath) =>
+        TryGetStagedInfo(archivePath, out StagedArchiveInfo? info) ? info.RootArchive : archivePath;
+
+    /// <summary>Maps a staged nested ZIP location back to its logical nested shell location without exposing temp paths.</summary>
+    public static string LogicalLocation(string location)
+    {
+        if (!TrySplit(location, out string archive, out string entry)) return location;
+        if (!TryGetStagedInfo(archive, out StagedArchiveInfo? info)) return location;
+        return entry.Length == 0
+            ? Location(info.LogicalParsingPath)
+            : Location(info.LogicalParsingPath + "\\" + entry.Replace('/', '\\'));
+    }
+
+    /// <summary>Maps a staged nested ZIP location back to its logical display/parsing path without the shell prefix.</summary>
+    public static string LogicalParsingName(string location) => PathTools.ParsingName(LogicalLocation(location));
+
+    private static bool TryGetStagedInfo(string archivePath, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out StagedArchiveInfo? info)
+    {
+        info = null;
+        string full;
+        try { full = Path.GetFullPath(archivePath); }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException) { return false; }
+        lock (StagedGate)
+        {
+            return StagedByPath.TryGetValue(full, out info);
+        }
+    }
+
+    private static bool TryFindExistingOuterArchive(string parsingPath, out string archive, out string remaining)
+    {
+        archive = remaining = "";
+        int start = 0;
+        while ((start = parsingPath.IndexOf(".zip", start, StringComparison.OrdinalIgnoreCase)) >= 0)
+        {
+            int end = start + 4;
+            if (end == parsingPath.Length || parsingPath[end] == '\\')
+            {
+                string candidate = parsingPath[..end];
+                if (File.Exists(candidate))
+                {
+                    archive = Path.GetFullPath(candidate);
+                    remaining = parsingPath[end..].Trim('\\').Replace('\\', '/');
+                    return true;
+                }
+                if (!Directory.Exists(candidate)) return false;
+            }
+            start = end;
+        }
+        return false;
+    }
+
+    private static bool TryStageNestedArchive(string outerArchive, string entry, string root, out string stagedArchive, CancellationToken token)
+    {
+        stagedArchive = "";
+        if (!TryValidLeafName(entry, out _)) return false;
+
+        string fullOuter;
+        long writeTicks;
+        long length;
+        try
+        {
+            fullOuter = Path.GetFullPath(outerArchive);
+            var fileInfo = new FileInfo(fullOuter);
+            if (!fileInfo.Exists) return false;
+            writeTicks = fileInfo.LastWriteTimeUtc.Ticks;
+            length = fileInfo.Length;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or NotSupportedException)
+        {
+            return false;
+        }
+
+        var key = new StagedArchiveKey(fullOuter, writeTicks, length, entry, root);
+        lock (StagedGate)
+        {
+            if (StagedByKey.TryGetValue(key, out StagedArchiveInfo? cached))
+            {
+                if (File.Exists(cached.StagedPath))
+                {
+                    stagedArchive = cached.StagedPath;
+                    return true;
+                }
+                // Evict only the forward cache key; keep StagedByPath so other tabs or history entries holding the prior
+                // staged path can still map back to their logical nested location and re-stage on demand.
+                StagedByKey.Remove(key);
+            }
+        }
+
+        if (!TryExtractEntryToTemp(fullOuter, entry, root, out string newlyStaged, token)) return false;
+
+        if (!IsReadableZipFile(newlyStaged))
+        {
+            if (Path.GetDirectoryName(newlyStaged) is { } invalidDir) DeleteStageDirectory(invalidDir);
+            return false;
+        }
+
+        string originLocation = Location(fullOuter + "\\" + entry.Replace('/', '\\'));
+        int lastSlash = entry.LastIndexOf('/');
+        string parentLocation = lastSlash < 0
+            ? Location(fullOuter)
+            : Location(fullOuter + "\\" + entry[..lastSlash].Replace('/', '\\'));
+
+        string? duplicateDir = null;
+        lock (StagedGate)
+        {
+            if (StagedByKey.TryGetValue(key, out StagedArchiveInfo? existing) && File.Exists(existing.StagedPath))
+            {
+                stagedArchive = existing.StagedPath;
+                duplicateDir = Path.GetDirectoryName(newlyStaged);
+            }
+            else
+            {
+                StagedByPath.TryGetValue(fullOuter, out StagedArchiveInfo? outerInfo);
+                string rootArchive = outerInfo?.RootArchive ?? fullOuter;
+                string logicalParsingPath = (outerInfo?.LogicalParsingPath ?? fullOuter) + "\\" + entry.Replace('/', '\\');
+                var info = new StagedArchiveInfo(newlyStaged, originLocation, parentLocation, rootArchive, logicalParsingPath);
+                StagedByKey[key] = info;
+                StagedByPath[newlyStaged] = info;
+                stagedArchive = newlyStaged;
+            }
+        }
+
+        if (duplicateDir is not null) DeleteStageDirectory(duplicateDir);
+        return true;
+    }
+
+    private static bool TryExtractEntryToTemp(string archive, string entry, string root, out string stagedPath, CancellationToken token)
+    {
+        stagedPath = "";
         if (!TryValidLeafName(entry, out string leafName)) return false;
 
-        string root = string.IsNullOrWhiteSpace(tempRoot) ? DefaultTempRoot : tempRoot;
         string? stageDir = null;
         try
         {
+            token.ThrowIfCancellationRequested();
             using var stream = new FileStream(archive, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             using var zip = new ZipArchive(stream, ZipArchiveMode.Read);
             ZipArchiveEntry? match = FindFileEntry(zip, entry);
@@ -128,7 +386,7 @@ public static class CompressedFolders
             using (Stream source = match.Open())
             using (var destination = new FileStream(target, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                source.CopyTo(destination);
+                CopyWithCancellation(source, destination, token);
             }
 
             CopyZoneIdentifier(archive, target);
@@ -137,10 +395,41 @@ public static class CompressedFolders
             stagedPath = target;
             return true;
         }
+        catch (OperationCanceledException)
+        {
+            if (stageDir is not null) DeleteStageDirectory(stageDir);
+            throw;
+        }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or NotSupportedException)
         {
             if (stageDir is not null) DeleteStageDirectory(stageDir);
             return false;
+        }
+    }
+
+    private static bool IsReadableZipFile(string path)
+    {
+        try
+        {
+            using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var zip = new ZipArchive(stream, ZipArchiveMode.Read);
+            _ = zip.Entries.Count;
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private static void CopyWithCancellation(Stream source, Stream destination, CancellationToken token)
+    {
+        byte[] buffer = new byte[81920];
+        int read;
+        while ((read = source.Read(buffer, 0, buffer.Length)) > 0)
+        {
+            token.ThrowIfCancellationRequested();
+            destination.Write(buffer, 0, read);
         }
     }
 
@@ -184,9 +473,8 @@ public static class CompressedFolders
         return insensitive;
     }
 
-    private static bool TryValidLeafName(string entry, out string leafName)
+    private static bool HasValidEntrySegments(string entry)
     {
-        leafName = "";
         string[] parts = entry.Split('/');
         if (parts.Length == 0) return false;
         char[] invalid = Path.GetInvalidFileNameChars();
@@ -194,6 +482,55 @@ public static class CompressedFolders
         {
             if (part.Length == 0 || part is "." or ".." || part.Contains(':') || part.IndexOfAny(invalid) >= 0) return false;
         }
+        return true;
+    }
+
+    private static bool AllRemainingZipSegmentsAreDirectories(string archivePath, string remaining)
+    {
+        int search = 0;
+        List<string>? zipPrefixes = null;
+        while ((search = remaining.IndexOf(".zip", search, StringComparison.OrdinalIgnoreCase)) >= 0)
+        {
+            int end = search + 4;
+            if (end == remaining.Length || remaining[end] == '/')
+            {
+                zipPrefixes ??= [];
+                zipPrefixes.Add(remaining[..end]);
+            }
+            search = end;
+        }
+        if (zipPrefixes is null) return true;
+
+        try
+        {
+            using var stream = new FileStream(archivePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var zip = new ZipArchive(stream, ZipArchiveMode.Read);
+            foreach (string prefix in zipPrefixes)
+            {
+                string dirPrefix = prefix + "/";
+                bool hasDir = false;
+                bool hasFile = false;
+                foreach (ZipArchiveEntry item in zip.Entries)
+                {
+                    string normalized = item.FullName.Replace('\\', '/');
+                    if (normalized.StartsWith(dirPrefix, StringComparison.OrdinalIgnoreCase)) hasDir = true;
+                    else if (!normalized.EndsWith('/') && string.Equals(normalized, prefix, StringComparison.OrdinalIgnoreCase)) hasFile = true;
+                }
+                if (!hasDir || hasFile) return false;
+            }
+            return true;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidDataException or NotSupportedException)
+        {
+            return false;
+        }
+    }
+
+    private static bool TryValidLeafName(string entry, out string leafName)
+    {
+        leafName = "";
+        if (!HasValidEntrySegments(entry)) return false;
+        string[] parts = entry.Split('/');
         string leaf = parts[^1];
         if (leaf.EndsWith('.') || leaf.EndsWith(' ')) return false;
         int firstDot = leaf.IndexOf('.');

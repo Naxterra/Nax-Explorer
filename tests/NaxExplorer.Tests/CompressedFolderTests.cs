@@ -323,6 +323,256 @@ internal static class CompressedFolderTests
             Check.That(File.Exists(freshFile), "fresh staging folder was removed prematurely");
             Check.That(Directory.Exists(freshDir), "fresh staging directory missing");
         });
+        yield return ("nested_zip_navigation_stages_lists_multilevel_and_preserves_parent_chain", "Opening a ZIP inside a ZIP (including three-level nesting and direct path resolution) stages cached read-only copies with Zone.Identifier propagated, lists entries without E_NOTIMPL, keeps logical paths and parent navigation intact, and never modifies or locks the outer archive.", () =>
+        {
+            string root = Fixtures.TempFolder("zip-nested-nav");
+            string outer = CreateNestedZipHierarchy(root);
+            byte[] outerBefore = File.ReadAllBytes(outer);
+            File.WriteAllText(outer + ":Zone.Identifier", "[ZoneTransfer]\r\nZoneId=3\r\n");
+
+            string outerLoc = CompressedFolders.Location(outer);
+            var outerListing = ShellFolderReader.ReadAsync(outerLoc, true, default).GetAwaiter().GetResult();
+            FileEntry innerEntry = outerListing.Entries.Single(e => e.Name.Equals("Inner.zip", StringComparison.OrdinalIgnoreCase));
+            Check.Equal(EntryKind.File, innerEntry.Kind);
+            Check.That(!CompressedFolders.IsStagedLocation(outerLoc), "outer archive mistaken for staged copy");
+            Check.That(!CompressedFolders.IsStagedLocation(innerEntry.FullPath), "outer archive entry mistaken for staged copy");
+
+            var innerListing = ShellFolderReader.ReadAsync(innerEntry.FullPath, true, default).GetAwaiter().GetResult();
+            Check.That(innerListing.ResolvedLocation is not null, "nested ZIP did not resolve to a staged location");
+            string stagedInner = innerListing.ResolvedLocation!;
+            Check.That(CompressedFolders.IsStagedLocation(stagedInner), "staged nested ZIP not marked staged");
+            Check.That(PathTools.SameLocation(outerLoc, innerListing.Parent), "nested ZIP parent did not point to outer archive");
+            Check.That(CompressedFolders.TryGetStagedArchiveOrigin(stagedInner, out string origin) && PathTools.SameLocation(innerEntry.FullPath, origin), "nested ZIP origin mismatch");
+            Check.That(PathTools.SameLocation(innerEntry.FullPath, CompressedFolders.LogicalLocation(stagedInner)), "logical location exposed temp path");
+            Check.That(PathTools.SameLocation(outer + @"\Inner.zip", CompressedFolders.LogicalParsingName(stagedInner)), "logical parsing name mismatch");
+            Check.That(CompressedFolders.TrySplit(stagedInner, out string stagedInnerFile, out _), "staged inner archive path split failed");
+            Check.That(PathTools.SameLocation(outer, CompressedFolders.OriginalArchive(stagedInnerFile)), "original archive mismatch");
+            Check.That(PathTools.SameLocation(root, FolderTreeReader.SyncTarget(stagedInner)!), "folder tree synced to temp folder instead of outer folder");
+            Check.That(File.Exists(stagedInnerFile + ":Zone.Identifier"), "Zone.Identifier missing on staged nested ZIP");
+            Check.That(innerListing.Entries.Any(e => e.Name.Equals("hello.txt", StringComparison.OrdinalIgnoreCase)), "hello.txt missing inside nested ZIP");
+
+            FileEntry subEntry = innerListing.Entries.Single(e => e.Kind == EntryKind.Folder && e.Name.Equals("Sub", StringComparison.OrdinalIgnoreCase));
+            Check.That(CompressedFolders.IsStagedLocation(subEntry.FullPath), "staged nested ZIP child not marked staged");
+            var subListing = ShellFolderReader.ReadAsync(subEntry.FullPath, true, default).GetAwaiter().GetResult();
+            Check.That(PathTools.SameLocation(stagedInner, subListing.Parent), "subfolder parent did not return to staged nested ZIP");
+            Check.That(PathTools.SameLocation(outer + @"\Inner.zip\Sub", CompressedFolders.LogicalParsingName(subEntry.FullPath)), "subfolder logical path mismatch");
+
+            FileEntry deepEntry = subListing.Entries.Single(e => e.Name.Equals("Deep.zip", StringComparison.OrdinalIgnoreCase));
+            var deepListing = ShellFolderReader.ReadAsync(deepEntry.FullPath, true, default).GetAwaiter().GetResult();
+            Check.That(deepListing.ResolvedLocation is not null, "third-level nested ZIP did not resolve");
+            string stagedDeep = deepListing.ResolvedLocation!;
+            Check.That(PathTools.SameLocation(subEntry.FullPath, deepListing.Parent), "third-level nested ZIP parent mismatch");
+            Check.That(PathTools.SameLocation(outer + @"\Inner.zip\Sub\Deep.zip", CompressedFolders.LogicalParsingName(stagedDeep)), "third-level logical path mismatch");
+            Check.That(CompressedFolders.TrySplit(stagedDeep, out string stagedDeepFile, out _), "staged deep archive split failed");
+            Check.That(PathTools.SameLocation(outer, CompressedFolders.OriginalArchive(stagedDeepFile)), "third-level original archive mismatch");
+            Check.That(File.Exists(stagedDeepFile + ":Zone.Identifier"), "Zone.Identifier missing on third-level nested ZIP");
+
+            FileEntry leaf = deepListing.Entries.Single(e => e.Name.Equals("leaf.txt", StringComparison.OrdinalIgnoreCase));
+            Check.That(CompressedFolders.TryStageEntryForOpen(leaf.FullPath, out string stagedLeaf), "opening file inside third-level nested ZIP failed");
+            Check.Equal("deep payload", File.ReadAllText(stagedLeaf));
+            Check.That(File.Exists(stagedLeaf + ":Zone.Identifier"), "Zone.Identifier missing on file opened from third-level nested ZIP");
+
+            string? directResolved = ShellFolderReader.ResolveAsync(outer + @"\Inner.zip\Sub").GetAwaiter().GetResult();
+            Check.That(directResolved is not null && PathTools.SameLocation(subEntry.FullPath, directResolved), "direct address-bar resolution of nested ZIP subfolder failed");
+
+            // Outer archive stays completely untouched and unlocked.
+            using (var lockCheck = new FileStream(outer, FileMode.Open, FileAccess.ReadWrite, FileShare.ReadWrite | FileShare.Delete))
+            {
+                Check.Equal(outerBefore.Length, lockCheck.Length);
+            }
+            Check.Sequence(outerBefore, File.ReadAllBytes(outer));
+        });
+        yield return ("nested_zip_extraction_copy_works_and_forces_read_only_drop_policy", "Copying entries out of a staged nested ZIP extracts their payloads cleanly, while DropPolicy and FileDragSession always force copy even with Shift held.", () =>
+        {
+            string root = Fixtures.TempFolder("zip-nested-extract");
+            string outer = CreateNestedZipHierarchy(root);
+            byte[] outerBefore = File.ReadAllBytes(outer);
+            string innerLoc = CompressedFolders.Location(outer + @"\Inner.zip");
+            var innerListing = ShellFolderReader.ReadAsync(innerLoc, true, default).GetAwaiter().GetResult();
+            FileEntry hello = innerListing.Entries.Single(e => e.Name.Equals("hello.txt", StringComparison.OrdinalIgnoreCase));
+            FileEntry sub = innerListing.Entries.Single(e => e.Kind == EntryKind.Folder && e.Name.Equals("Sub", StringComparison.OrdinalIgnoreCase));
+
+            string target = Directory.CreateDirectory(Path.Combine(root, "Extracted")).FullName;
+            Check.That(!DropPolicy.Moves(control: false, shift: true, [hello.FullPath], target), "Shift drag from staged nested ZIP unexpectedly chose move");
+            var drag = new FileDragSession([hello.FullPath]);
+            drag.Hover(target, control: false, shift: true);
+            Check.That(drag.Release(control: false, shift: true) is { Move: false }, "FileDragSession allowed move from staged nested ZIP");
+
+            var progress = new OperationProgress();
+            ShellActions.TransferAsync(TransferPlan.Plan([hello.FullPath, sub.FullPath], target, false, null), false, IntPtr.Zero, progress).GetAwaiter().GetResult();
+            Check.Equal(0, progress.Failures.Count);
+            Check.That(!progress.IsCancelled, "nested ZIP copy cancelled");
+            Check.Equal("inner payload", File.ReadAllText(Path.Combine(target, "hello.txt")));
+            Check.That(File.Exists(Path.Combine(target, @"Sub\Deep.zip")), "nested subfolder entry was not extracted");
+            Check.Sequence(outerBefore, File.ReadAllBytes(outer));
+        });
+        yield return ("nested_zip_cache_reuses_staged_copy_and_invalidates_on_outer_change", "Resolving the same nested ZIP reuses its cached staged file, invalidates when the outer archive changes, and re-stages if the temporary copy disappears.", () =>
+        {
+            string root = Fixtures.TempFolder("zip-nested-cache");
+            string tempRoot = Path.Combine(root, "staged");
+            string outer = CreateNestedZipHierarchy(root);
+            string innerLoc = CompressedFolders.Location(outer + @"\Inner.zip");
+
+            Check.That(CompressedFolders.TryResolveNestedLocation(innerLoc, out string first, tempRoot), "first nested resolve failed");
+            Check.That(CompressedFolders.TryResolveNestedLocation(innerLoc, out string second, tempRoot), "second nested resolve failed");
+            Check.Equal(first, second);
+            Check.Equal(1, Directory.GetDirectories(tempRoot).Length);
+
+            // Rewrite outer archive with updated nested content so length and timestamp change.
+            string inner2 = Path.Combine(root, "InnerUpdated.zip");
+            using (var archive = ZipFile.Open(inner2, ZipArchiveMode.Create))
+            {
+                using var text = new StreamWriter(archive.CreateEntry("updated.txt").Open());
+                text.Write("updated inner archive payload");
+            }
+            File.Delete(outer);
+            using (var archive = ZipFile.Open(outer, ZipArchiveMode.Create))
+            {
+                archive.CreateEntryFromFile(inner2, "Inner.zip");
+            }
+            File.SetLastWriteTimeUtc(outer, DateTime.UtcNow.AddSeconds(5));
+
+            Check.That(CompressedFolders.TryResolveNestedLocation(innerLoc, out string third, tempRoot), "post-update nested resolve failed");
+            Check.That(!PathTools.SameLocation(first, third), "stale staged archive reused after outer archive changed");
+            var updatedListing = ShellFolderReader.ReadAsync(third, true, default).GetAwaiter().GetResult();
+            Check.That(updatedListing.Entries.Any(e => e.Name.Equals("updated.txt", StringComparison.OrdinalIgnoreCase)), "updated nested entry missing");
+
+            // Refreshing an old staged handle after the outer archive changed refreshes automatically instead of reading stale temp data.
+            var refreshedFromOldHandle = ShellFolderReader.ReadAsync(first, true, default).GetAwaiter().GetResult();
+            Check.That(refreshedFromOldHandle.ResolvedLocation is not null, "stale handle did not re-resolve to updated archive");
+            Check.That(refreshedFromOldHandle.Entries.Any(e => e.Name.Equals("updated.txt", StringComparison.OrdinalIgnoreCase)), "stale handle served outdated entries after outer archive update");
+
+            // Removing the staged file externally triggers automatic re-staging and preserves reverse lookup for sibling tabs/history.
+            string liveStaged = refreshedFromOldHandle.ResolvedLocation!;
+            string liveSub = liveStaged + @"\Sub";
+            Check.That(CompressedFolders.TrySplit(liveStaged, out string liveStagedFile, out _), "split live staged path failed");
+            File.SetAttributes(liveStagedFile, FileAttributes.Normal);
+            File.Delete(liveStagedFile);
+            var recovered = ShellFolderReader.ReadAsync(liveStaged, true, default).GetAwaiter().GetResult();
+            Check.That(recovered.ResolvedLocation is not null && recovered.Entries.Any(e => e.Name.Equals("updated.txt", StringComparison.OrdinalIgnoreCase)), "deleted staged archive did not re-stage cleanly");
+            Check.That(PathTools.SameLocation(innerLoc, CompressedFolders.LogicalLocation(liveStaged)), "prior staged path lost its logical mapping after eviction");
+            Check.That(PathTools.SameLocation(innerLoc + @"\Sub", CompressedFolders.LogicalLocation(liveSub)), "prior staged subfolder path lost its logical mapping after eviction");
+
+            // Deleting the outer archive causes refreshing a staged handle to fail instead of returning stale temp contents.
+            File.Delete(outer);
+            bool missingOuterFailed = false;
+            try
+            {
+                ShellFolderReader.ReadAsync(recovered.ResolvedLocation!, true, default).GetAwaiter().GetResult();
+            }
+            catch (IOException) { missingOuterFailed = true; }
+            Check.That(missingOuterFailed, "refreshing a staged nested ZIP succeeded after outer archive was deleted");
+        });
+        yield return ("nested_zip_directory_named_dot_zip_lists_natively_and_hosts_inner_zip", "A real directory named Dir.zip inside a ZIP lists natively through Windows while a nested Real.zip file inside that directory still stages and opens cleanly.", () =>
+        {
+            string root = Fixtures.TempFolder("zip-dir-named-zip");
+            string realInner = Path.Combine(root, "Real.zip");
+            using (var inner = ZipFile.Open(realInner, ZipArchiveMode.Create))
+            {
+                using var text = new StreamWriter(inner.CreateEntry("inside.txt").Open());
+                text.Write("from real inner zip");
+            }
+            string outer = Path.Combine(root, "Outer.zip");
+            using (var archive = ZipFile.Open(outer, ZipArchiveMode.Create))
+            {
+                archive.CreateEntry("Dir.zip/");
+                using (var text = new StreamWriter(archive.CreateEntry("Dir.zip/note.txt").Open())) text.Write("dir note");
+                archive.CreateEntryFromFile(realInner, "Dir.zip/Real.zip");
+            }
+
+            string dirLoc = CompressedFolders.Location(outer + @"\Dir.zip");
+            var dirListing = ShellFolderReader.ReadAsync(dirLoc, true, default).GetAwaiter().GetResult();
+            Check.That(dirListing.ResolvedLocation is null, "directory named Dir.zip was unnecessarily staged");
+            Check.That(dirListing.Entries.Any(e => e.Name.Equals("note.txt", StringComparison.OrdinalIgnoreCase)), "note.txt missing from Dir.zip folder");
+            FileEntry nested = dirListing.Entries.Single(e => e.Name.Equals("Real.zip", StringComparison.OrdinalIgnoreCase));
+
+            var nestedListing = ShellFolderReader.ReadAsync(nested.FullPath, true, default).GetAwaiter().GetResult();
+            Check.That(nestedListing.ResolvedLocation is not null, "Real.zip inside Dir.zip folder did not stage");
+            Check.That(PathTools.SameLocation(dirLoc, nestedListing.Parent), "Real.zip parent did not return to Dir.zip folder");
+            Check.That(nestedListing.Entries.Any(e => e.Name.Equals("inside.txt", StringComparison.OrdinalIgnoreCase)), "inside.txt missing from Real.zip");
+        });
+        yield return ("nested_zip_rejects_corrupt_missing_traversal_and_cleans_up_on_cancel", "Corrupt, missing, traversal, and reserved-name nested ZIP paths fail cleanly without leaking temporary directories, and cancellation removes partial staging folders.", () =>
+        {
+            string root = Fixtures.TempFolder("zip-nested-errors");
+            string tempRoot = Path.Combine(root, "staged");
+            string outer = Path.Combine(root, "Outer.zip");
+            using (var archive = ZipFile.Open(outer, ZipArchiveMode.Create))
+            {
+                using (var text = new StreamWriter(archive.CreateEntry("Broken.zip").Open())) text.Write("not a valid zip file");
+                using (var text = new StreamWriter(archive.CreateEntry("Good.zip").Open())) text.Write("placeholder");
+            }
+
+            Check.That(!CompressedFolders.TryResolveNestedLocation(CompressedFolders.Location(outer + @"\Missing.zip"), out _, tempRoot), "missing nested ZIP resolved");
+            Check.That(!CompressedFolders.TryResolveNestedLocation(CompressedFolders.Location(outer + @"\..\escape.zip"), out _, tempRoot), "traversal nested ZIP resolved");
+            Check.That(!CompressedFolders.TryResolveNestedLocation(CompressedFolders.Location(outer + @"\CON.zip"), out _, tempRoot), "reserved device nested ZIP resolved");
+            Check.That(!CompressedFolders.TryResolveNestedLocation(CompressedFolders.Location(outer + @"\CON .zip"), out _, tempRoot), "space-padded reserved nested ZIP resolved");
+            Check.That(!Directory.Exists(tempRoot) || Directory.GetDirectories(tempRoot).Length == 0, "rejected nested ZIP created temp directories");
+
+            using var cts = new CancellationTokenSource();
+            cts.Cancel();
+            bool cancelled = false;
+            try
+            {
+                CompressedFolders.TryResolveNestedLocation(CompressedFolders.Location(outer + @"\Good.zip"), out _, tempRoot, cts.Token);
+            }
+            catch (OperationCanceledException) { cancelled = true; }
+            Check.That(cancelled, "cancelled nested ZIP resolve did not throw OperationCanceledException");
+            Check.That(!Directory.Exists(tempRoot) || Directory.GetDirectories(tempRoot).Length == 0, "cancelled nested ZIP left staging directory behind");
+
+            bool failed = false;
+            try
+            {
+                ShellFolderReader.ReadAsync(CompressedFolders.Location(outer + @"\Broken.zip"), true, default).GetAwaiter().GetResult();
+            }
+            catch (IOException) { failed = true; }
+            Check.That(failed, "corrupt nested ZIP unexpectedly succeeded");
+
+            // Valid outer + valid inner followed by traversal tails or deeper invalid/corrupt/reserved .zip targets must be rejected.
+            string validHierarchy = CreateNestedZipHierarchy(Directory.CreateDirectory(Path.Combine(root, "deep-guards")).FullName);
+            string innerWithBroken = Path.Combine(root, "InnerWithBroken.zip");
+            using (var inner = ZipFile.Open(innerWithBroken, ZipArchiveMode.Create))
+            {
+                using var text = new StreamWriter(inner.CreateEntry("BrokenDeep.zip").Open());
+                text.Write("not a valid nested zip");
+            }
+            string outerWithBrokenDeep = Path.Combine(root, "OuterWithBrokenDeep.zip");
+            using (var archive = ZipFile.Open(outerWithBrokenDeep, ZipArchiveMode.Create))
+            {
+                archive.CreateEntryFromFile(innerWithBroken, "Inner.zip");
+            }
+
+            Check.That(!CompressedFolders.TryResolveNestedLocation(CompressedFolders.Location(validHierarchy + @"\Inner.zip\..\.."), out _, tempRoot), "traversal tail after valid nested ZIP resolved");
+            Check.That(!CompressedFolders.TryResolveNestedLocation(CompressedFolders.Location(validHierarchy + @"\Inner.zip\..\escape.zip"), out _, tempRoot), "traversal .zip tail after valid nested ZIP resolved");
+            Check.That(!CompressedFolders.TryResolveNestedLocation(CompressedFolders.Location(validHierarchy + @"\Inner.zip\CON.zip"), out _, tempRoot), "reserved deeper .zip tail resolved");
+            Check.That(!CompressedFolders.TryResolveNestedLocation(CompressedFolders.Location(validHierarchy + @"\Inner.zip\MissingDeep.zip"), out _, tempRoot), "missing deeper .zip tail resolved");
+            Check.That(!CompressedFolders.TryResolveNestedLocation(CompressedFolders.Location(outerWithBrokenDeep + @"\Inner.zip\BrokenDeep.zip"), out _, tempRoot), "corrupt deeper .zip tail resolved");
+            Check.That(ShellFolderReader.ResolveAsync(validHierarchy + @"\Inner.zip\..\..").GetAwaiter().GetResult() is null, "ResolveAsync escaped staged archive via traversal tail");
+            Check.That(ShellFolderReader.ResolveAsync(outerWithBrokenDeep + @"\Inner.zip\BrokenDeep.zip").GetAwaiter().GetResult() is null, "ResolveAsync accepted corrupt deeper nested ZIP");
+        });
+    }
+
+    private static string CreateNestedZipHierarchy(string root)
+    {
+        string deep = Path.Combine(root, "Deep.zip");
+        using (var archive = ZipFile.Open(deep, ZipArchiveMode.Create))
+        {
+            using var text = new StreamWriter(archive.CreateEntry("leaf.txt").Open());
+            text.Write("deep payload");
+        }
+        string inner = Path.Combine(root, "Inner.zip");
+        using (var archive = ZipFile.Open(inner, ZipArchiveMode.Create))
+        {
+            using (var text = new StreamWriter(archive.CreateEntry("hello.txt").Open())) text.Write("inner payload");
+            archive.CreateEntryFromFile(deep, "Sub/Deep.zip");
+        }
+        string outer = Path.Combine(root, "Outer.zip");
+        using (var archive = ZipFile.Open(outer, ZipArchiveMode.Create))
+        {
+            archive.CreateEntryFromFile(inner, "Inner.zip");
+        }
+        File.Delete(deep);
+        File.Delete(inner);
+        return outer;
     }
 
     private static string CreateZip(string root)

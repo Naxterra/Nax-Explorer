@@ -101,6 +101,8 @@ internal static class Loc
         ["ForceDeleteElevationFailed"] = ("Administrator elevation could not be started.", "Administratorrechte konnten nicht angefordert werden."),
         ["OperationAlreadyRunning"] = ("An operation is already running on one of these items.", "Für eines dieser Elemente läuft bereits ein Vorgang."),
         ["ShellItemsNoCopy"] = ("These items cannot be copied or moved from here. Use their right-click menu, for example \"Restore\" in the Recycle Bin.", "Diese Elemente lassen sich von hier aus nicht kopieren oder verschieben. Nutzen Sie ihr Kontextmenü, im Papierkorb zum Beispiel „Wiederherstellen“."),
+        ["NestedZipUnavailable"] = ("This nested ZIP archive could not be opened directly. Extract it to a folder first.", "Dieses verschachtelte ZIP-Archiv konnte nicht direkt geöffnet werden. Entpacken Sie es zuerst in einen Ordner."),
+        ["NestedArchiveReadOnly"] = ("Nested ZIP archives are read-only here. You can open, copy, or extract their contents.", "Verschachtelte ZIP-Archive sind hier schreibgeschützt. Sie können ihren Inhalt öffnen, kopieren oder entpacken."),
         ["DropToRecycleBin"] = ("Move to the Recycle Bin", "In den Papierkorb verschieben"),
         ["EmptyRecycleBin"] =("Empty Recycle Bin", "Papierkorb leeren"),
         ["Network"] = ("Network", "Netzwerk"),

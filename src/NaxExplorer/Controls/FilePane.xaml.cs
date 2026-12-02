@@ -213,7 +213,7 @@ public sealed partial class FilePane : UserControl
 
     internal PaneSettings Save() => new()
     {
-        Tabs = _tabs.Select(t => t.Location).ToList(),
+        Tabs = _tabs.Select(t => CompressedFolders.LogicalLocation(t.Location)).ToList(),
         ActiveTab = Math.Max(0, _tabs.IndexOf(_tab)),
         View = _tab.View,
         Sort = _tab.Sort,
@@ -380,7 +380,7 @@ public sealed partial class FilePane : UserControl
         if (_tab.Header is null) return;
         _tab.Header.Header = _tab.Search is { } search ? $"“{search.Query}”" : PlaceName(_tab.Location);
         ((FontIconSource)_tab.Header.IconSource).Glyph = _tab.Search is not null ? "" : PathTools.IsThisPc(_tab.Location) ? "" : "";
-        ToolTipService.SetToolTip(_tab.Header, PathTools.IsThisPc(_tab.Location) ? Loc.T("ThisPC") : _tab.Location);
+        ToolTipService.SetToolTip(_tab.Header, PathTools.IsThisPc(_tab.Location) ? Loc.T("ThisPC") : CompressedFolders.LogicalLocation(_tab.Location));
     }
 
     // ---------------------------------------------------------------- navigation
@@ -410,7 +410,7 @@ public sealed partial class FilePane : UserControl
             return;
         }
         string from = _tab.Location;
-        if (_tab.History.GoBack() is { } back) await NavigateAsync(back, PathTools.IsSameOrInside(from, back) ? ChildOf(from, back) : null, record: false);
+        if (_tab.History.GoBack() is { } back) await NavigateAsync(back, SelectionForAncestor(from, back), record: false);
     }
 
     internal async void GoForward()
@@ -429,10 +429,18 @@ public sealed partial class FilePane : UserControl
         if (PathTools.IsShellPlace(from))
         {
             // Windows named the place one level up when the shell place was listed.
-            await NavigateAsync(_tab.ShellParent ?? PathTools.ThisPc, from);
+            string select = CompressedFolders.TryGetStagedArchiveOrigin(from, out string origin) ? origin : from;
+            await NavigateAsync(_tab.ShellParent ?? PathTools.ThisPc, select);
             return;
         }
         if (PathTools.Parent(from) is { } parent) await NavigateAsync(parent, PathTools.IsThisPc(parent) ? Path.GetPathRoot(from) : from);
+    }
+
+    /// <summary>The item to select in <paramref name="ancestor"/> when returning from <paramref name="from"/>.</summary>
+    private static string? SelectionForAncestor(string from, string ancestor)
+    {
+        string effective = CompressedFolders.TryGetStagedArchiveOrigin(from, out string origin) ? origin : from;
+        return PathTools.IsSameOrInside(effective, ancestor) ? ChildOf(effective, ancestor) : null;
     }
 
     /// <summary>The direct child of <paramref name="ancestor"/> on the way to <paramref name="path"/>, to select it after going up.</summary>
@@ -579,11 +587,13 @@ public sealed partial class FilePane : UserControl
         slow.SafeTick(() => LoadingBar.Visibility = Visibility.Visible);
         slow.Start();
         List<FileEntry> entries;
+        string? shellParent = null;
+        string? resolvedLocation = null;
         string? error = null;
         ListingOptions listing = Listing;
         try
         {
-            entries = await ReadEntriesAsync(tab, location, listing, cts.Token);
+            (entries, shellParent, resolvedLocation) = await ReadEntriesAsync(location, listing, cts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -609,6 +619,22 @@ public sealed partial class FilePane : UserControl
             }
         }
         if (cts.IsCancellationRequested || tab != _tab || !ReferenceEquals(location, tab.Location)) return;
+        if (PathTools.IsShellPlace(location))
+        {
+            if (error is null) tab.ShellParent = shellParent;
+            if (resolvedLocation is not null && !PathTools.SameLocation(resolvedLocation, location))
+            {
+                tab.Location = resolvedLocation;
+                tab.History.ReplaceCurrent(resolvedLocation);
+                location = resolvedLocation;
+            }
+            if (error is null)
+            {
+                ShowCrumbs();
+                UpdateTabHeader();
+                _owner.OnPaneLocationChanged(this);
+            }
+        }
         _entries = entries;
         _owner.OnPaneReloaded(this);
         ShowEntries(tab.Selection);
@@ -623,25 +649,18 @@ public sealed partial class FilePane : UserControl
     }
 
     /// <summary>
-    /// Reads a place: the drives for This PC, Windows' own list for a shell place, the folder otherwise. For a shell
-    /// place the tab learns the place one level up, and the address bar is drawn again with the names Windows gave.
+    /// Reads a place: the drives for This PC, Windows' own list for a shell place, the folder otherwise. Returns any
+    /// shell parent and resolved backing location so the caller updates tab state only after staleness checks pass.
     /// </summary>
-    private async Task<List<FileEntry>> ReadEntriesAsync(PaneTab tab, string location, ListingOptions listing, CancellationToken token)
+    private static async Task<(List<FileEntry> Entries, string? ShellParent, string? ResolvedLocation)> ReadEntriesAsync(string location, ListingOptions listing, CancellationToken token)
     {
         if (PathTools.IsShellPlace(location))
         {
             ShellListing shell = await ShellFolderReader.ReadAsync(location, listing.ShowHidden, token);
             token.ThrowIfCancellationRequested();
-            tab.ShellParent = shell.Parent;
-            if (tab == _tab && ReferenceEquals(location, tab.Location))
-            {
-                ShowCrumbs();
-                UpdateTabHeader();
-                _owner.OnPaneLocationChanged(this);
-            }
-            return shell.Entries;
+            return (shell.Entries, shell.Parent, shell.ResolvedLocation);
         }
-        return await Task.Run(() => PathTools.IsThisPc(location) ? DirectoryReader.ReadDrives() : DirectoryReader.Read(location, listing, token), token);
+        return (await Task.Run(() => PathTools.IsThisPc(location) ? DirectoryReader.ReadDrives() : DirectoryReader.Read(location, listing, token), token), null, null);
     }
 
     /// <summary>Set by the window for the pane that should take the keyboard focus when its first folder is shown.</summary>
@@ -849,9 +868,11 @@ public sealed partial class FilePane : UserControl
         string location = tab.Location;
         ListingOptions listing = Listing;
         List<FileEntry> fresh;
+        string? shellParent = null;
+        string? resolvedLocation = null;
         try
         {
-            fresh = await ReadEntriesAsync(tab, location, listing, CancellationToken.None);
+            (fresh, shellParent, resolvedLocation) = await ReadEntriesAsync(location, listing, CancellationToken.None);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -867,6 +888,24 @@ public sealed partial class FilePane : UserControl
         if (_closed || refreshVersion != _refreshVersion || tab != _tab || !PathTools.SameLocation(location, tab.Location) || tab.Search is not null) return;
         if (_renaming || _renameEdit.IsActive) { _refreshAfterRename = true; return; }
         if (IsSelectingWithMouse) { _refreshAfterSelection = true; return; }
+        if (PathTools.IsShellPlace(location))
+        {
+            bool parentChanged = !string.Equals(tab.ShellParent, shellParent, StringComparison.OrdinalIgnoreCase);
+            tab.ShellParent = shellParent;
+            bool locationChanged = resolvedLocation is not null && !PathTools.SameLocation(resolvedLocation, location);
+            if (locationChanged)
+            {
+                tab.Location = resolvedLocation!;
+                tab.History.ReplaceCurrent(resolvedLocation!);
+                location = resolvedLocation!;
+            }
+            if (parentChanged || locationChanged)
+            {
+                ShowCrumbs();
+                UpdateTabHeader();
+                _owner.OnPaneLocationChanged(this);
+            }
+        }
         FolderChanges changes = FolderChanges.Compute(_entries, fresh);
         _entries = fresh;
         if (!changes.IsEmpty)
@@ -1882,6 +1921,11 @@ public sealed partial class FilePane : UserControl
     {
         IReadOnlyList<string> paths = SelectedPaths;
         if (paths.Count == 0 || RefuseShellItems(paths)) return;
+        if (cut && paths.Any(CompressedFolders.IsStagedLocation))
+        {
+            _owner.ShowMessage(Loc.T("NestedArchiveReadOnly"), InfoBarSeverity.Informational);
+            return;
+        }
         if (!FileClipboard.Put(paths, cut, _owner.Hwnd))
         {
             _owner.ShowMessage(Loc.T("ClipboardBusy"), InfoBarSeverity.Warning);
@@ -1920,6 +1964,11 @@ public sealed partial class FilePane : UserControl
         FilePane? other = _owner.OtherPane(this);
         IReadOnlyList<string> paths = SelectedPaths;
         if (paths.Count == 0) return;
+        if (move && paths.Any(CompressedFolders.IsStagedLocation))
+        {
+            _owner.ShowMessage(Loc.T("NestedArchiveReadOnly"), InfoBarSeverity.Informational);
+            return;
+        }
         if (other is null)
         {
             // With one pane there is no other pane to go to, so the user picks the folder in the app's own chooser.
@@ -1942,7 +1991,7 @@ public sealed partial class FilePane : UserControl
                 : (await ShellFolderReader.ReadAsync(CompressedFolders.Location(archive), true, default)).Entries.Select(e => e.FullPath).ToArray();
             if (paths.Count == 0) return;
             string? start = CompressedFolders.TrySplit(archive is null ? Location : CompressedFolders.Location(archive), out string zip, out _)
-                ? Path.GetDirectoryName(zip) : Folder;
+                ? Path.GetDirectoryName(CompressedFolders.OriginalArchive(zip)) : Folder;
             if (await _owner.ChooseFolderAsync(false, paths, start) is { } target) await CheckedTransfer(paths, target, false);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or System.Runtime.InteropServices.COMException)
@@ -1955,6 +2004,11 @@ public sealed partial class FilePane : UserControl
     private async Task<bool> CheckedTransfer(IReadOnlyList<string> paths, string target, bool move)
     {
         if (RefuseShellItems(paths) || PathTools.IsShellPlace(target)) return false;
+        if (move && paths.Any(CompressedFolders.IsStagedLocation))
+        {
+            _owner.ShowMessage(Loc.T("NestedArchiveReadOnly"), InfoBarSeverity.Informational);
+            return false;
+        }
         switch (await Task.Run(() => TransferCheck.Check(paths, target, move)))
         {
             case TransferProblem.IntoItself:
@@ -1971,6 +2025,11 @@ public sealed partial class FilePane : UserControl
     {
         IReadOnlyList<string> paths = SelectedPaths;
         if (paths.Count == 0) return;
+        if (paths.Any(CompressedFolders.IsStagedLocation))
+        {
+            _owner.ShowMessage(Loc.T("NestedArchiveReadOnly"), InfoBarSeverity.Informational);
+            return;
+        }
         int index = CurrentList.SelectedIndex;
         bool completed = await _owner.DeleteAsync(paths, permanently);
         if (_tab.Search is not null)
@@ -2257,7 +2316,11 @@ public sealed partial class FilePane : UserControl
         IReadOnlyList<string> paths = SelectedPaths.Count > 0 ? SelectedPaths : Folder is { } folder ? new[] { folder } : Array.Empty<string>();
         if (paths.Count == 0) return;
         var package = new DataPackage();
-        package.SetText(string.Join(Environment.NewLine, paths.Select(p => p.Contains(' ') ? $"\"{p}\"" : p)));
+        package.SetText(string.Join(Environment.NewLine, paths.Select(p =>
+        {
+            string logical = CompressedFolders.LogicalParsingName(p);
+            return logical.Contains(' ') ? $"\"{logical}\"" : logical;
+        })));
         Clipboard.SetContent(package);
         _owner.ShowMessage(Loc.F("PathCopied", paths.Count), InfoBarSeverity.Informational);
     }
@@ -2424,18 +2487,19 @@ public sealed partial class FilePane : UserControl
         // of the menu brings what it offers instead, such as "Restore".
         if (PathTools.IsShellPlace(item.Entry.FullPath))
         {
+            bool readOnlyZip = CompressedFolders.IsStagedLocation(item.Entry.FullPath);
             if (CompressedFolders.IsEntry(item.Entry.FullPath))
             {
-                menu.Items.Add(Item("Cut", "", () => Copy(cut: true), "Ctrl+X"));
+                if (!readOnlyZip) menu.Items.Add(Item("Cut", "", () => Copy(cut: true), "Ctrl+X"));
                 menu.Items.Add(Item("Copy", "", () => Copy(cut: false), "Ctrl+C"));
                 menu.Items.Add(Item("ExtractToFolder", "", () => ExtractToFolder()));
                 bool otherFolder = _owner.OtherPane(this) is not { } otherPane || otherPane.Folder is not null;
                 bool onePane = _owner.OtherPane(this) is null;
                 menu.Items.Add(Item(onePane ? "CopyToFolder" : "CopyToOther", "", () => TransferToOtherPane(false), "F7", otherFolder));
-                menu.Items.Add(Item(onePane ? "MoveToFolder" : "MoveToOther", "", () => TransferToOtherPane(true), "F8", otherFolder));
+                if (!readOnlyZip) menu.Items.Add(Item(onePane ? "MoveToFolder" : "MoveToOther", "", () => TransferToOtherPane(true), "F8", otherFolder));
                 menu.Items.Add(new MenuFlyoutSeparator());
             }
-            menu.Items.Add(Item("Delete", "", () => Delete(permanently: Native.IsKeyDown(0x10)), "Del"));
+            if (!readOnlyZip) menu.Items.Add(Item("Delete", "", () => Delete(permanently: Native.IsKeyDown(0x10)), "Del"));
             menu.Items.Add(Tagged(Item("Properties", "", ShowProperties, "Alt+Enter"), ShellMenuMerge.PropertiesTag));
             return menu;
         }
@@ -2600,17 +2664,21 @@ public sealed partial class FilePane : UserControl
 
     private async void Item_DragStarting(UIElement sender, DragStartingEventArgs e)
     {
+        string[] paths = e.Data.Properties.TryGetValue(InternalDragFormat, out object? value) && value is string[] own
+            ? own : _nativeDragPaths ?? SelectedPaths.ToArray();
         // RequestedOperation describes the data package. The native drag has a
         // separate allowed-operation mask, which must permit both choices before
         // the drag starts so Ctrl/Shift can change the action while it is running.
-        e.AllowedOperations = DataPackageOperation.Copy | DataPackageOperation.Move;
-        e.Data.RequestedOperation = DataPackageOperation.Copy | DataPackageOperation.Move;
+        // Staged nested ZIP copies are read-only snapshots and allow copy only.
+        DataPackageOperation allowed = paths.Any(CompressedFolders.IsStagedLocation)
+            ? DataPackageOperation.Copy
+            : DataPackageOperation.Copy | DataPackageOperation.Move;
+        e.AllowedOperations = allowed;
+        e.Data.RequestedOperation = allowed;
         var deferral = e.GetDeferral();
         long started = InteractionTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
         try
         {
-            string[] paths = e.Data.Properties.TryGetValue(InternalDragFormat, out object? value) && value is string[] own
-                ? own : _nativeDragPaths ?? SelectedPaths.ToArray();
             if (paths.Length == 0 || paths.Any(path => PathTools.IsShellPlace(path) && !CompressedFolders.IsEntry(path)))
             {
                 e.Cancel = true;
@@ -2629,7 +2697,7 @@ public sealed partial class FilePane : UserControl
             if (_closed) { e.Cancel = true; return; }
             if (items is not null) e.Data.SetStorageItems(items, readOnly: false);
             else e.Data.SetDataProvider(StandardDataFormats.StorageItems, request => ProvideStorageItems(request, paths));
-            e.Data.RequestedOperation = DataPackageOperation.Copy | DataPackageOperation.Move;
+            e.Data.RequestedOperation = allowed;
             InteractionTrace.Record("drag-ready", started, new { Count = paths.Length, Ready = items is not null, Allowed = e.AllowedOperations.ToString(), Requested = e.Data.RequestedOperation.ToString() });
         }
         catch (Exception ex)
@@ -2704,7 +2772,9 @@ public sealed partial class FilePane : UserControl
             e.Data.SetDataProvider(ShellClipboardIds.Format, request => ProvideShellIds(request, paths));
         else
             e.Data.SetDataProvider(StandardDataFormats.StorageItems, request => ProvideStorageItems(request, paths));
-        e.Data.RequestedOperation = DataPackageOperation.Copy | DataPackageOperation.Move;
+        e.Data.RequestedOperation = paths.Any(CompressedFolders.IsStagedLocation)
+            ? DataPackageOperation.Copy
+            : DataPackageOperation.Copy | DataPackageOperation.Move;
         IsDraggingItems = true;
         _owner.OnPaneMouseSelectionStarted(this);
         CancelFolderSizes();
@@ -2858,7 +2928,7 @@ public sealed partial class FilePane : UserControl
     private async void Breadcrumb_ItemClicked(BreadcrumbBar sender, BreadcrumbBarItemClickedEventArgs args)
     {
         if (args.Item is not Crumb crumb) return;
-        if (!PathTools.SameLocation(crumb.Location, _tab.Location)) await NavigateAsync(crumb.Location, ChildOf(_tab.Location, crumb.Location));
+        if (!PathTools.SameLocation(crumb.Location, _tab.Location)) await NavigateAsync(crumb.Location, SelectionForAncestor(_tab.Location, crumb.Location));
     }
 
     private void AddressArea_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
@@ -2876,7 +2946,7 @@ public sealed partial class FilePane : UserControl
         menu.Items.Add(Item("CopyAddress", "", () =>
         {
             var package = new DataPackage();
-            package.SetText(PathTools.IsThisPc(Location) ? "shell:MyComputerFolder" : PathTools.ParsingName(Location));
+            package.SetText(PathTools.IsThisPc(Location) ? "shell:MyComputerFolder" : CompressedFolders.LogicalParsingName(Location));
             try { Clipboard.SetContent(package); _owner.ShowMessage(Loc.T("PathCopied"), InfoBarSeverity.Informational); }
             catch (System.Runtime.InteropServices.COMException) { _owner.ShowMessage(Loc.T("ClipboardBusy"), InfoBarSeverity.Warning); }
         }));
@@ -2888,7 +2958,7 @@ public sealed partial class FilePane : UserControl
     {
         BreadcrumbScroller.Visibility = Visibility.Collapsed;
         AddressBox.Visibility = Visibility.Visible;
-        AddressBox.Text = PathTools.IsThisPc(_tab.Location) ? "" : PathTools.ParsingName(_tab.Location);
+        AddressBox.Text = PathTools.IsThisPc(_tab.Location) ? "" : CompressedFolders.LogicalParsingName(_tab.Location);
         // The box was collapsed, so its inner text field exists only after a layout pass. The keyboard focus goes
         // straight into that field; focusing the AutoSuggestBox itself left typing with nowhere to go.
         AddressBox.UpdateLayout();

@@ -108,7 +108,7 @@ public static class FolderTreeReader
     public static string? SyncTarget(string? location)
     {
         if (string.IsNullOrWhiteSpace(location) || PathTools.IsThisPc(location)) return null;
-        if (CompressedFolders.TrySplit(location, out string archive, out _)) return Path.GetDirectoryName(archive);
+        if (CompressedFolders.TrySplit(location, out string archive, out _)) return Path.GetDirectoryName(CompressedFolders.OriginalArchive(archive));
         return location;
     }
 

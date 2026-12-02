@@ -41,8 +41,8 @@ internal struct PropertyKey(Guid format, uint id)
     public uint Id = id;
 }
 
-/// <summary>What a shell place shows: its own name, the place one level up, and its items.</summary>
-internal sealed record ShellListing(string Name, string Parent, List<FileEntry> Entries);
+/// <summary>What a shell place shows: its own name, the place one level up, its items, and any resolved backing location.</summary>
+internal sealed record ShellListing(string Name, string Parent, List<FileEntry> Entries, string? ResolvedLocation = null);
 
 /// <summary>
 /// Lists places that are not folders on disk the way Windows lists them, such as the Recycle Bin, Network, a computer
@@ -60,6 +60,7 @@ internal static class ShellFolderReader
     private const uint SfgaoFileSystem = 0x40000000;
     private const uint SfgaoStream = 0x00400000;
     private const uint SfgaoHidden = 0x00080000;
+    private const int HrNotImplemented = unchecked((int)0x80004001);
 
     private static readonly Guid BhidEnumItems = new("94F60519-2850-4924-AA5A-D15E84868039");
     private static readonly Guid IidEnumShellItems = typeof(IEnumShellItems).GUID;
@@ -96,6 +97,13 @@ internal static class ShellFolderReader
     /// </summary>
     public static Task<string?> ResolveAsync(string text) => RunOnSta(() =>
     {
+        if (ResolveDirect(text) is { } direct) return direct;
+        if (CompressedFolders.TryResolveNestedLocation(text, out string resolved)) return ResolveDirect(resolved);
+        return null;
+    });
+
+    private static string? ResolveDirect(string text)
+    {
         Guid riid = Native.IID_IShellItem;
         if (Native.SHCreateItemFromParsingName(PathTools.ParsingName(text), IntPtr.Zero, ref riid, out IShellItem item) != 0) return null;
         try
@@ -115,23 +123,82 @@ internal static class ShellFolderReader
         {
             Native.Release(item);
         }
-    });
+    }
 
     private static ShellListing Read(string location, bool showHidden, CancellationToken token)
     {
+        if (CompressedFolders.IsStagedLocation(location))
+        {
+            string logical = CompressedFolders.LogicalLocation(location);
+            if (!PathTools.SameLocation(logical, location))
+            {
+                if (!CompressedFolders.TryResolveNestedLocation(logical, out string current, token: token))
+                {
+                    bool outerMissing = CompressedFolders.TrySplit(location, out string stagedArchive, out _)
+                        && !File.Exists(CompressedFolders.OriginalArchive(stagedArchive));
+                    throw new IOException(outerMissing ? Loc.F("FolderNotFound", CompressedFolders.LogicalParsingName(location)) : Loc.T("NestedZipUnavailable"));
+                }
+                if (TryReadDirect(current, showHidden, token, out ShellListing? currentListing, out int currentHr, out bool currentBindFail))
+                {
+                    return PathTools.SameLocation(current, location)
+                        ? currentListing!
+                        : currentListing! with { ResolvedLocation = current };
+                }
+                throw CreateReadException(currentHr, currentBindFail, nestedZipFallback: true);
+            }
+        }
+
+        if (TryReadDirect(location, showHidden, token, out ShellListing? listing, out int failureHr, out bool failedAtBind))
+            return listing!;
+
+        if ((!failedAtBind || failureHr == HrNotImplemented)
+            && CompressedFolders.TryResolveNestedLocation(location, out string resolved, token: token))
+        {
+            if (TryReadDirect(resolved, showHidden, token, out ShellListing? resolvedListing, out int resolvedHr, out bool resolvedBindFail))
+                return resolvedListing! with { ResolvedLocation = resolved };
+            throw CreateReadException(resolvedHr, resolvedBindFail, nestedZipFallback: true);
+        }
+
+        bool isNestedZipEntry = failedAtBind && failureHr == HrNotImplemented
+            && CompressedFolders.IsEntry(location) && CompressedFolders.IsZip(location);
+        throw CreateReadException(failureHr, failedAtBind, nestedZipFallback: isNestedZipEntry);
+    }
+
+    private static IOException CreateReadException(int hr, bool failedAtBind, bool nestedZipFallback)
+    {
+        if (nestedZipFallback && hr == HrNotImplemented) return new IOException(Loc.T("NestedZipUnavailable"));
+        return new IOException(Marshal.GetExceptionForHR(hr)?.Message ?? Loc.T(failedAtBind ? "AccessDenied" : "FolderNotFound"));
+    }
+
+    private static bool TryReadDirect(string location, bool showHidden, CancellationToken token, out ShellListing? listing, out int failureHr, out bool failedAtBind)
+    {
+        listing = null;
+        failureHr = 0;
+        failedAtBind = false;
         Guid riid = Native.IID_IShellItem;
         int created = Native.SHCreateItemFromParsingName(PathTools.ParsingName(location), IntPtr.Zero, ref riid, out IShellItem folder);
-        if (created != 0) throw new IOException(Marshal.GetExceptionForHR(created)?.Message ?? Loc.T("FolderNotFound"));
+        if (created != 0)
+        {
+            failureHr = created;
+            return false;
+        }
         try
         {
             string name = Name(folder, SigdnNormalDisplay) ?? location;
             s_names[location] = name;
-            string parent = ParentOf(folder);
+            string parent = CompressedFolders.TryGetStagedArchiveParent(location, out string stagedParent, out _)
+                ? stagedParent
+                : ParentOf(folder);
             string? parsing = Name(folder, SigdnDesktopAbsoluteParsing);
             bool keepShellIdentity = parsing is not null && parsing.StartsWith(RecycleBin, StringComparison.OrdinalIgnoreCase);
             Guid handler = BhidEnumItems, enumId = IidEnumShellItems;
             int bound = folder.BindToHandler(IntPtr.Zero, ref handler, ref enumId, out IntPtr enumPointer);
-            if (bound != 0 || enumPointer == IntPtr.Zero) throw new IOException(Marshal.GetExceptionForHR(bound)?.Message ?? Loc.T("AccessDenied"));
+            if (bound != 0 || enumPointer == IntPtr.Zero)
+            {
+                failureHr = bound;
+                failedAtBind = true;
+                return false;
+            }
             var entries = new List<FileEntry>();
             var items = (IEnumShellItems)Marshal.GetObjectForIUnknown(enumPointer);
             Marshal.Release(enumPointer);
@@ -154,7 +221,8 @@ internal static class ShellFolderReader
                 Native.Release(items);
             }
             token.ThrowIfCancellationRequested();
-            return new ShellListing(name, parent, entries);
+            listing = new ShellListing(name, parent, entries);
+            return true;
         }
         finally
         {
