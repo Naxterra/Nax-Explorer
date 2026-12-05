@@ -265,7 +265,7 @@ public static class LiveSearch
         bool searchNames = request.InNames && !names.IsEmpty;
         bool searchContents = request.InContents && !contents.IsEmpty;
         if (!searchNames && !searchContents) return;
-        if (string.IsNullOrWhiteSpace(request.Root) || PathTools.IsThisPc(request.Root) || PathTools.IsShellPlace(request.Root)) return;
+        if (string.IsNullOrWhiteSpace(request.Root) || PathTools.IsThisPc(request.Root) || PathTools.IsVirtualPlace(request.Root)) return;
 
         var queue = Channel.CreateBounded<FileEntry>(new BoundedChannelOptions(2048) { SingleWriter = true, FullMode = BoundedChannelFullMode.Wait });
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(token);

@@ -121,7 +121,7 @@ public sealed partial class PreviewPanel : UserControl
                 NameText.Text = Loc.F("SelectedCount", selected.Count);
                 int folders = selected.Count(i => i.Entry.IsContainer);
                 AddDetail("DetailSelection", Loc.F("Contains", folders, selected.Count - folders));
-                if (selected.All(i => i.Entry.Kind != EntryKind.Drive && !PathTools.IsShellPlace(i.Entry.FullPath)))
+                if (selected.All(i => i.Entry.Kind != EntryKind.Drive && !PathTools.IsVirtualPlace(i.Entry.FullPath)))
                 {
                     // Selected cloud folders whose list is not on this device are not looked into, so selecting them
                     // never makes the sync app fetch anything; the totals say how many were left out.
@@ -135,7 +135,7 @@ public sealed partial class PreviewPanel : UserControl
             else
             {
                 NameText.Text = FilePane.PlaceName(folder);
-                if (PathTools.IsShellPlace(folder))
+                if (PathTools.IsVirtualPlace(folder))
                 {
                     // Virtual folders have a shell picture and name, but no filesystem tree to measure.
                     PictureArea.Visibility = Visibility.Visible;
@@ -153,7 +153,7 @@ public sealed partial class PreviewPanel : UserControl
         PictureArea.Visibility = Visibility.Visible;
         SetPicture(item.Icon);
         Actions.Visibility = Visibility.Visible;
-        bool picture = entry.Kind == EntryKind.File && !PathTools.IsShellPlace(entry.FullPath) && FileTypes.IsViewerImage(entry.Extension);
+        bool picture = entry.Kind == EntryKind.File && !PathTools.IsVirtualPlace(entry.FullPath) && FileTypes.IsViewerImage(entry.Extension);
         ViewButton.Visibility = picture ? Visibility.Visible : Visibility.Collapsed;
         OpenButton.Content = entry.IsContainer ? Loc.T("OpenFolder") : Loc.T("Open");
 
@@ -166,9 +166,9 @@ public sealed partial class PreviewPanel : UserControl
         if (item.Cloud != CloudState.None) AddDetail("DetailCloud", item.CloudText);
 
         int side = (int)Math.Min(1200, Math.Max(200, ActualWidth - 24) * (XamlRoot?.RasterizationScale ?? 1));
-        if (PathTools.IsShellPlace(entry.FullPath))
+        if (PathTools.IsVirtualPlace(entry.FullPath))
         {
-            // An item of the Recycle Bin, a phone or another shell place has no path to read; Windows draws its picture.
+            // An item of the Recycle Bin, a phone, a virtual archive or another shell place has no path to read; Windows draws its picture.
             ShowShellThumbnail(entry.FullPath, entry.IsContainer ? 256 : side);
             return;
         }

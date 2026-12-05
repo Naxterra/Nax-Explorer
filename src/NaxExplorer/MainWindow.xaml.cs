@@ -1092,7 +1092,7 @@ public sealed partial class MainWindow : Window
 
     private async Task RefreshTreeFolderAsync(string folder)
     {
-        if (_closed || !Settings.ShowFolderTree || string.IsNullOrWhiteSpace(folder) || PathTools.IsShellPlace(folder)) return;
+        if (_closed || !Settings.ShowFolderTree || string.IsNullOrWhiteSpace(folder) || PathTools.IsVirtualPlace(folder)) return;
         var matches = new List<TreeViewNode>();
         CollectMatchingTreeNodes(FolderTree.RootNodes, folder, matches);
         foreach (TreeViewNode treeNode in matches) await RefreshTreeNodeAsync(treeNode);

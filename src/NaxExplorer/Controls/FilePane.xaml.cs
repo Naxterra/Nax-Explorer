@@ -387,7 +387,15 @@ public sealed partial class FilePane : UserControl
 
     internal async Task NavigateAsync(string location, string? select = null, bool record = true)
     {
-        if (!PathTools.IsThisPc(location) && !PathTools.IsShellPlace(location) && !Directory.Exists(location))
+        if (PathTools.IsArchivePlace(location))
+        {
+            if (!ArchiveBrowser.TrySplit(location, out string archivePath, out _) || !File.Exists(archivePath))
+            {
+                _owner.ShowMessage(Loc.F("FolderNotFound", location), InfoBarSeverity.Warning);
+                return;
+            }
+        }
+        else if (!PathTools.IsThisPc(location) && !PathTools.IsShellPlace(location) && !Directory.Exists(location))
         {
             _owner.ShowMessage(Loc.F("FolderNotFound", location), InfoBarSeverity.Warning);
             return;
@@ -780,7 +788,7 @@ public sealed partial class FilePane : UserControl
     private void UpdateFreeSpace(string location)
     {
         _freeSpace = "";
-        if (PathTools.IsThisPc(location) || PathTools.IsShellPlace(location)) return;
+        if (PathTools.IsThisPc(location) || PathTools.IsVirtualPlace(location)) return;
         string? root = Path.GetPathRoot(location);
         if (string.IsNullOrEmpty(root)) return;
         Task.Run(() =>
@@ -923,7 +931,7 @@ public sealed partial class FilePane : UserControl
             if (_closed) return;
             // The folder itself was deleted or renamed: go to the nearest folder that still exists.
             // A shell place that cannot be listed any more keeps its rows until the user goes elsewhere.
-            if (PathTools.IsShellPlace(location)) return;
+            if (PathTools.IsVirtualPlace(location)) return;
             string? up = location;
             while (up is not null && !PathTools.IsThisPc(up) && !Directory.Exists(up)) up = PathTools.Parent(up);
             if (tab == _tab && up is not null && !PathTools.SameLocation(up, location)) await NavigateAsync(up);
@@ -1433,7 +1441,7 @@ public sealed partial class FilePane : UserControl
                 if (node is TextBox or ButtonBase) break;
                 if (node is SelectorItem { Content: FileItem item } row)
                 {
-                    if (item.Entry.Kind != EntryKind.Drive && !item.IsRenaming && (!PathTools.IsShellPlace(item.Entry.FullPath) || CompressedFolders.IsEntry(item.Entry.FullPath)))
+                    if (item.Entry.Kind != EntryKind.Drive && !item.IsRenaming && (!PathTools.IsVirtualPlace(item.Entry.FullPath) || CompressedFolders.IsEntry(item.Entry.FullPath)))
                     {
                         _itemGesture.Press(point.Position.X, point.Position.Y);
                         _itemGestureList = list;
@@ -1975,8 +1983,8 @@ public sealed partial class FilePane : UserControl
 
     internal void ShowInViewer(FileItem item)
     {
-        if (PathTools.IsShellPlace(item.Entry.FullPath)) return;
-        List<string> pictures = _items.Where(i => i.Entry.Kind == EntryKind.File && !PathTools.IsShellPlace(i.Entry.FullPath) && FileTypes.IsViewerImage(i.Entry.Extension)).Select(i => i.Entry.FullPath).ToList();
+        if (PathTools.IsVirtualPlace(item.Entry.FullPath)) return;
+        List<string> pictures = _items.Where(i => i.Entry.Kind == EntryKind.File && !PathTools.IsVirtualPlace(i.Entry.FullPath) && FileTypes.IsViewerImage(i.Entry.Extension)).Select(i => i.Entry.FullPath).ToList();
         int index = pictures.FindIndex(p => string.Equals(p, item.Entry.FullPath, StringComparison.OrdinalIgnoreCase));
         if (index < 0) return;
         _owner.ShowViewer(pictures, index, this);
@@ -2187,7 +2195,7 @@ public sealed partial class FilePane : UserControl
     internal void BeginRename()
     {
         if (_renaming || _renameEdit.IsActive) return;
-        if (SelectedItems is not [var item, ..] || item.Entry.Kind == EntryKind.Drive || PathTools.IsShellPlace(item.Entry.FullPath)) return;
+        if (SelectedItems is not [var item, ..] || item.Entry.Kind == EntryKind.Drive || PathTools.IsVirtualPlace(item.Entry.FullPath)) return;
         CurrentList.SelectedItems.Clear();
         CurrentList.SelectedItem = item;
         CurrentList.ScrollIntoView(item);
@@ -2596,7 +2604,7 @@ public sealed partial class FilePane : UserControl
         var menu = new MenuFlyout();
         bool container = item.Entry.IsContainer;
         bool drive = item.Entry.Kind == EntryKind.Drive;
-        bool picture = !container && !PathTools.IsShellPlace(item.Entry.FullPath) && FileTypes.IsViewerImage(item.Entry.Extension);
+        bool picture = !container && !PathTools.IsVirtualPlace(item.Entry.FullPath) && FileTypes.IsViewerImage(item.Entry.Extension);
         bool several = SelectedItems.Count > 1;
         var open = Item("Open", "", OpenSelected, "Enter");
         open.FontWeight = FontWeights.SemiBold;
@@ -2917,7 +2925,7 @@ public sealed partial class FilePane : UserControl
         }
         string[] paths = SelectedPaths.ToArray();
         PointerPoint dragPoint = e.GetCurrentPoint(container);
-        if (paths.Length == 0 || IsDraggingItems || paths.Any(p => PathTools.IsShellPlace(p) && !CompressedFolders.IsEntry(p)))
+        if (paths.Length == 0 || IsDraggingItems || paths.Any(p => PathTools.IsVirtualPlace(p) && !CompressedFolders.IsEntry(p)))
         {
             ResetItemGesture();
             return;
@@ -2963,7 +2971,7 @@ public sealed partial class FilePane : UserControl
     {
         string[] paths = e.Data.Properties.TryGetValue(InternalDragFormat, out object? value) && value is string[] own
             ? own : _nativeDragPaths ?? SelectedPaths.ToArray();
-        if (paths.Length == 0 || paths.Any(path => PathTools.IsShellPlace(path) && !CompressedFolders.IsEntry(path)))
+        if (paths.Length == 0 || paths.Any(path => PathTools.IsVirtualPlace(path) && !CompressedFolders.IsEntry(path)))
         {
             e.Cancel = true;
             FinishItemDrag(moved: false);
@@ -3032,7 +3040,7 @@ public sealed partial class FilePane : UserControl
         string[] paths = e.Items.OfType<FileItem>().Where(i => i.Entry.Kind != EntryKind.Drive).Select(i => i.Entry.FullPath).ToArray();
         // Items of the Recycle Bin or a phone have no path another folder could take; they are restored or copied
         // through their context menu instead.
-        if (paths.Length == 0 || paths.Any(path => PathTools.IsShellPlace(path) && !CompressedFolders.IsEntry(path)))
+        if (paths.Length == 0 || paths.Any(path => PathTools.IsVirtualPlace(path) && !CompressedFolders.IsEntry(path)))
         {
             e.Cancel = true;
             return;
@@ -3103,7 +3111,7 @@ public sealed partial class FilePane : UserControl
         string? target = DropTarget(e);
         string[]? internalPaths = InternalDragPaths(e.DataView);
         bool files = e.DataView.Contains(StandardDataFormats.StorageItems) || internalPaths is not null;
-        if (target is null || PathTools.IsShellPlace(target) || !files)
+        if (target is null || PathTools.IsVirtualPlace(target) || !files)
         {
             e.AcceptedOperation = DataPackageOperation.None;
             return;
@@ -3147,7 +3155,7 @@ public sealed partial class FilePane : UserControl
     {
         e.Handled = true;
         string? target = DropTarget(e);
-        if (target is null || PathTools.IsShellPlace(target))
+        if (target is null || PathTools.IsVirtualPlace(target))
         {
             e.AcceptedOperation = DataPackageOperation.None;
             return;

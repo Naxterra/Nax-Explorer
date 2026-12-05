@@ -27,6 +27,9 @@ public static class PathTools
     /// <summary>True for a virtual location inside a browsed archive.</summary>
     public static bool IsArchivePlace(string location) => location.StartsWith(ArchivePrefix, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>True for any virtual place (shell place or browsed archive) that is not a directory on disk.</summary>
+    public static bool IsVirtualPlace(string location) => IsShellPlace(location) || IsArchivePlace(location);
+
     /// <summary>The place for a name Windows parses, such as "::{GUID}" or "\\SERVER".</summary>
     public static string ShellPlace(string parsingName) => IsShellPlace(parsingName) ? parsingName : ShellPrefix + parsingName;
 

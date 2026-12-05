@@ -17,7 +17,7 @@ public static class FolderTreeReader
     /// </summary>
     public static List<FolderTreeItem> ReadChildren(string folder, bool showHidden, bool showProtected, CancellationToken token = default)
     {
-        if (string.IsNullOrWhiteSpace(folder) || PathTools.IsShellPlace(folder)) return [];
+        if (string.IsNullOrWhiteSpace(folder) || PathTools.IsVirtualPlace(folder)) return [];
         token.ThrowIfCancellationRequested();
         try
         {
@@ -70,7 +70,7 @@ public static class FolderTreeReader
     /// </summary>
     public static bool HasSubfolders(string folder, FileAttributes attributes, bool showHidden, bool showProtected)
     {
-        if (string.IsNullOrWhiteSpace(folder) || PathTools.IsShellPlace(folder)) return false;
+        if (string.IsNullOrWhiteSpace(folder) || PathTools.IsVirtualPlace(folder)) return false;
         if ((attributes & FileAttributes.Directory) == 0) return false;
         if (CloudFiles.IsUnfetchedFolder(attributes)) return false;
         if (FolderStats.IsNetworkPath(folder)) return true;
@@ -143,7 +143,7 @@ public static class FolderTreeReader
     public static List<string> AncestorsUnder(string rootPath, string? location)
     {
         if (SyncTarget(location) is not { } target) return [];
-        if (PathTools.IsShellPlace(rootPath) || PathTools.IsShellPlace(target)) return [];
+        if (PathTools.IsVirtualPlace(rootPath) || PathTools.IsVirtualPlace(target)) return [];
         if (PathTools.SameLocation(rootPath, target) || !PathTools.IsSameOrInside(target, rootPath)) return [];
 
         string cleanRoot = rootPath.TrimEnd('\\');
