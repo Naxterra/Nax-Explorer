@@ -108,7 +108,7 @@ public static class NaxCopyHandoff
     private static bool IsRealFilesystemPath(string path)
     {
         if (string.IsNullOrWhiteSpace(path)) return false;
-        if (PathTools.IsThisPc(path) || PathTools.IsShellPlace(path)) return false;
+        if (PathTools.IsThisPc(path) || PathTools.IsShellPlace(path) || PathTools.IsArchivePlace(path)) return false;
         if (CompressedFolders.IsStagedLocation(path) || CompressedFolders.TrySplit(path, out _, out _)) return false;
         return Path.IsPathFullyQualified(path);
     }

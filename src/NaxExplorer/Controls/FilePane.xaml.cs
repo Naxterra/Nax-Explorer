@@ -153,11 +153,11 @@ public sealed partial class FilePane : UserControl
 
     internal string Location => _tab.Location;
 
-    /// <summary>The folder shown, or null on "This PC" and while search results are shown.</summary>
-    internal string? Folder => _tab.Search is null && !PathTools.IsThisPc(_tab.Location) && !PathTools.IsShellPlace(_tab.Location) ? _tab.Location : null;
+    /// <summary>The folder shown, or null on "This PC", shell/archive virtual places and while search results are shown.</summary>
+    internal string? Folder => _tab.Search is null && !PathTools.IsThisPc(_tab.Location) && !PathTools.IsShellPlace(_tab.Location) && !PathTools.IsArchivePlace(_tab.Location) ? _tab.Location : null;
 
     /// <summary>The folder the pane is in, also while search results are shown.</summary>
-    internal string? FolderOrSearchRoot => PathTools.IsThisPc(_tab.Location) || PathTools.IsShellPlace(_tab.Location) ? null : _tab.Location;
+    internal string? FolderOrSearchRoot => PathTools.IsThisPc(_tab.Location) || PathTools.IsShellPlace(_tab.Location) || PathTools.IsArchivePlace(_tab.Location) ? null : _tab.Location;
 
     internal bool IsSearchOpen => _tab.Search is not null;
 
@@ -481,6 +481,7 @@ public sealed partial class FilePane : UserControl
     /// <summary>The name of a place as Windows shows it: "Dieser PC", "Lokaler Datenträger (C:)", "Benutzer".</summary>
     internal static string PlaceName(string location) =>
         PathTools.IsThisPc(location) ? Loc.T("ThisPC")
+        : PathTools.IsArchivePlace(location) ? PathTools.TabTitle(location, Loc.T("ThisPC"))
         : PathTools.IsShellPlace(location) ? ShellFolderReader.KnownName(location) ?? ShellPlaceFallbackName(location)
         : ShellNames.Known(location);
 
@@ -533,7 +534,10 @@ public sealed partial class FilePane : UserControl
             // its name is known, and the bar is drawn once more when it arrives.
             if (segments.Count > 2)
             {
-                foreach (Core.PathSegment segment in segments.Skip(2)) ShellNames.OfFolder(segment.Location);
+                foreach (Core.PathSegment segment in segments.Skip(2))
+                {
+                    if (!PathTools.IsArchivePlace(segment.Location)) ShellNames.OfFolder(segment.Location);
+                }
                 queue.SafeEnqueue(() => RedrawCrumbs(location, segments));
             }
             if (segments.Count > 1) ShellNames.OfDrive(segments[1].Location);
@@ -656,6 +660,20 @@ public sealed partial class FilePane : UserControl
     /// </summary>
     private static async Task<(List<FileEntry> Entries, string? ShellParent, string? ResolvedLocation)> ReadEntriesAsync(string location, ListingOptions listing, SortColumn sort, bool descending, CancellationToken token)
     {
+        if (PathTools.IsArchivePlace(location))
+        {
+            AppSettings settings = App.Instance!.Settings;
+            ArchiveEngineAvailability detected = ArchiveEngine.Detect(settings.SevenZipPath, settings.WinRarPath);
+            ArchiveEngineKind active = ArchiveEngine.ResolveActive(settings, detected);
+            List<FileEntry> archiveEntries = await Task.Run(() =>
+            {
+                List<FileEntry> list = ArchiveBrowser.ReadDirectory(location, active, detected, token);
+                token.ThrowIfCancellationRequested();
+                EntrySorter.Sort(list, sort, descending);
+                return list;
+            }, token);
+            return (archiveEntries, null, null);
+        }
         if (PathTools.IsShellPlace(location))
         {
             ShellListing shell = await ShellFolderReader.ReadAsync(location, listing.ShowHidden, token);
@@ -843,7 +861,7 @@ public sealed partial class FilePane : UserControl
 
     private void StartWatcher(string location)
     {
-        if (_closed || PathTools.IsThisPc(location) || PathTools.IsShellPlace(location)) return;
+        if (_closed || PathTools.IsThisPc(location) || PathTools.IsShellPlace(location) || PathTools.IsArchivePlace(location)) return;
         try
         {
             var watcher = new FileSystemWatcher(location)
@@ -1872,9 +1890,24 @@ public sealed partial class FilePane : UserControl
     internal async void OpenItem(FileItem item)
     {
         string path = item.Entry.FullPath;
+        if (PathTools.IsArchivePlace(path))
+        {
+            if (item.Entry.IsContainer)
+            {
+                await NavigateAsync(path);
+                return;
+            }
+            await OpenArchiveEntryAsync(item);
+            return;
+        }
         if (item.Entry.Kind == EntryKind.File && CompressedFolders.IsZip(path))
         {
             await NavigateAsync(CompressedFolders.Location(path));
+            return;
+        }
+        if (item.Entry.Kind == EntryKind.File && CanBrowseArchive(path))
+        {
+            await NavigateAsync(ArchiveBrowser.Location(path));
             return;
         }
         if (item.Entry.IsContainer)
@@ -1893,6 +1926,51 @@ public sealed partial class FilePane : UserControl
             return;
         }
         if (!ShellActions.Open(path, _owner.Hwnd)) _owner.ShowMessage(Loc.F("OpenFailed", item.Entry.Name), InfoBarSeverity.Error);
+    }
+
+    private bool CanBrowseArchive(string path)
+    {
+        ArchiveEngineAvailability detected = ArchiveEngine.Detect(Settings.SevenZipPath, Settings.WinRarPath);
+        ArchiveEngineKind active = ArchiveEngine.ResolveActive(Settings, detected);
+        return ArchiveBrowser.CanBrowse(path, active, detected);
+    }
+
+    private async Task OpenArchiveEntryAsync(FileItem item)
+    {
+        try
+        {
+            ArchiveEngineAvailability detected = ArchiveEngine.Detect(Settings.SevenZipPath, Settings.WinRarPath);
+            ArchiveEngineKind active = ArchiveEngine.ResolveActive(Settings, detected);
+            string? staged = await ArchiveBrowser.StageEntryForOpenAsync(item.Entry.FullPath, active, detected);
+            if (_closed) return;
+            if (staged is null)
+            {
+                _owner.ShowMessage(Loc.F("OpenFailed", item.Entry.Name), InfoBarSeverity.Error);
+                return;
+            }
+            if (CompressedFolders.IsZip(staged))
+            {
+                await NavigateAsync(CompressedFolders.Location(staged));
+                return;
+            }
+            if (ArchiveBrowser.CanBrowse(staged, active, detected))
+            {
+                await NavigateAsync(ArchiveBrowser.Location(staged));
+                return;
+            }
+            if (Settings.OpenImagesInViewer && FileTypes.IsViewerImage(Path.GetExtension(staged)))
+            {
+                _owner.ShowViewer(new[] { staged }, 0, this);
+                return;
+            }
+            if (!ShellActions.Open(staged, _owner.Hwnd))
+                _owner.ShowMessage(Loc.F("OpenFailed", item.Entry.Name), InfoBarSeverity.Error);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            CrashLog.Write(ex);
+            if (!_closed) _owner.ShowMessage(Loc.F("OpenFailed", item.Entry.Name), InfoBarSeverity.Error);
+        }
     }
 
     internal void ShowInViewer(FileItem item)
@@ -1995,6 +2073,27 @@ public sealed partial class FilePane : UserControl
             _owner.ShowMessage(Loc.T("NestedArchiveReadOnly"), InfoBarSeverity.Informational);
             return;
         }
+        if (paths.Any(PathTools.IsArchivePlace))
+        {
+            if (move)
+            {
+                _owner.ShowMessage(Loc.T("NestedArchiveReadOnly"), InfoBarSeverity.Informational);
+                return;
+            }
+            string? targetFolder;
+            if (other is null)
+            {
+                string? startDir = ArchiveBrowser.TrySplit(paths[0], out string arch, out _) ? Path.GetDirectoryName(arch) : null;
+                targetFolder = await _owner.ChooseFolderAsync(false, paths, startDir);
+            }
+            else
+            {
+                targetFolder = other.Folder;
+                if (targetFolder is null) _owner.ShowMessage(Loc.T("OtherPaneNoFolder"), InfoBarSeverity.Warning);
+            }
+            if (targetFolder is not null) await ExtractArchiveEntriesAsync(paths, targetFolder);
+            return;
+        }
         if (other is null)
         {
             // With one pane there is no other pane to go to, so the user picks the folder in the app's own chooser.
@@ -2051,6 +2150,11 @@ public sealed partial class FilePane : UserControl
     {
         IReadOnlyList<string> paths = SelectedPaths;
         if (paths.Count == 0) return;
+        if (paths.Any(PathTools.IsArchivePlace))
+        {
+            _owner.ShowMessage(Loc.T("NestedArchiveReadOnly"), InfoBarSeverity.Informational);
+            return;
+        }
         if (paths.Any(CompressedFolders.IsStagedLocation))
         {
             _owner.ShowMessage(Loc.T("NestedArchiveReadOnly"), InfoBarSeverity.Informational);
@@ -2440,7 +2544,7 @@ public sealed partial class FilePane : UserControl
     {
         IReadOnlyList<string> paths = SelectedPaths;
         if (paths.Count == 0 && item.Entry.Kind == EntryKind.Drive) paths = new[] { item.Entry.FullPath };
-        var loading = paths.Count > 0
+        var loading = paths.Count > 0 && !paths.Any(PathTools.IsArchivePlace)
             ? ShellMenuSession.ForItemsAsync(paths, _owner.Hwnd, extended: false)
             : Task.FromResult<(ShellMenuSession, List<ShellMenuEntry>)?>(null);
         ShellMenuMerge.Show(BuildItemMenu(item), ContentArea, point, loading, _owner, background: false);
@@ -2509,6 +2613,14 @@ public sealed partial class FilePane : UserControl
         if (_tab.Search is not null) menu.Items.Add(Item("OpenLocation","", () => OpenLocation(item)));
         if (!container && !several) StartMenuPinMenu.Add(menu, item.Entry.FullPath, _owner);
         menu.Items.Add(new MenuFlyoutSeparator());
+        if (PathTools.IsArchivePlace(item.Entry.FullPath))
+        {
+            bool otherFolder = _owner.OtherPane(this) is not { } otherPane || otherPane.Folder is not null;
+            bool onePane = _owner.OtherPane(this) is null;
+            menu.Items.Add(Item("ExtractToFolder", "", () => _ = ExtractSelectedArchiveEntriesToChosenFolderAsync()));
+            menu.Items.Add(Item(onePane ? "CopyToFolder" : "CopyToOther", "", () => TransferToOtherPane(false), "F7", otherFolder));
+            return menu;
+        }
         // An item of the Recycle Bin or another shell place cannot be copied, moved or renamed by path; Windows' part
         // of the menu brings what it offers instead, such as "Restore".
         if (PathTools.IsShellPlace(item.Entry.FullPath))
@@ -2642,6 +2754,37 @@ public sealed partial class FilePane : UserControl
         await ExtractWithEngineAsync(archivePath, target, kind, detected);
     }
 
+    private async Task ExtractSelectedArchiveEntriesToChosenFolderAsync()
+    {
+        IReadOnlyList<string> paths = SelectedPaths;
+        if (paths.Count == 0) return;
+        string? startDir = ArchiveBrowser.TrySplit(paths[0], out string arch, out _) ? Path.GetDirectoryName(arch) : null;
+        if (await _owner.ChooseFolderAsync(false, paths, startDir) is not { } target) return;
+        await ExtractArchiveEntriesAsync(paths, target);
+    }
+
+    private async Task ExtractArchiveEntriesAsync(IReadOnlyList<string> entryPaths, string destination)
+    {
+        try
+        {
+            ArchiveEngineAvailability detected = ArchiveEngine.Detect(Settings.SevenZipPath, Settings.WinRarPath);
+            ArchiveEngineKind active = ArchiveEngine.ResolveActive(Settings, detected);
+            ArchiveOperationResult result = await ArchiveBrowser.ExtractEntriesAsync(entryPaths, destination, active, detected);
+            if (_closed) return;
+            if (!result.Succeeded)
+            {
+                _owner.ShowMessage(result.ErrorMessage ?? Loc.T("ArchiveOperationFailed"), InfoBarSeverity.Error);
+                return;
+            }
+            _owner.RefreshPanesShowing(destination);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            CrashLog.Write(ex);
+            if (!_closed) _owner.ShowMessage(ex.Message, InfoBarSeverity.Error);
+        }
+    }
+
     private async Task ExtractWithEngineAsync(string archivePath, string destination, ArchiveEngineKind kind, ArchiveEngineAvailability detected)
     {
         try
@@ -2687,6 +2830,12 @@ public sealed partial class FilePane : UserControl
     {
         var menu = new MenuFlyout();
         if (CompressedFolders.TrySplit(Location, out _, out _)) menu.Items.Add(Item("ExtractAll", "", () => ExtractToFolder(Location)));
+        else if (ArchiveBrowser.TrySplit(Location, out string archivePath, out _))
+        {
+            ArchiveEngineAvailability detected = ArchiveEngine.Detect(Settings.SevenZipPath, Settings.WinRarPath);
+            ArchiveEngineKind active = ArchiveEngine.ResolveActive(Settings, detected);
+            menu.Items.Add(Item("ExtractAll", "", () => _ = ExtractToChosenFolderAsync(archivePath, active, detected)));
+        }
         bool folder = Folder is not null;
         if (folder)
         {

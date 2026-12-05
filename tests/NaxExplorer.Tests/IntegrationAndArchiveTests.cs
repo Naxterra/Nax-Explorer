@@ -203,5 +203,87 @@ internal static class IntegrationAndArchiveTests
             Check.Equal("Mit Google Drive öffnen", remaining[0].Text);
             Check.Equal("In Google Drive freigeben", remaining[1].Text);
         });
+
+        yield return ("archive_browser_navigates_breadcrumbs_parent_and_parses_unrar_and_seven_zip_listings",
+            "ArchiveBrowser builds archive: locations with parent/breadcrumb navigation and parses both localized UnRAR vt and 7z slt listings including implicit subfolders.", () =>
+        {
+            string loc = ArchiveBrowser.Location(@"C:\Downloads\game.rar", @"sub\deep");
+            Check.That(PathTools.IsArchivePlace(loc), "must be archive place");
+            Check.Equal("deep", PathTools.TabTitle(loc, "This PC"));
+            Check.Equal(ArchiveBrowser.Location(@"C:\Downloads\game.rar", "sub"), PathTools.Parent(loc));
+            Check.Equal(ArchiveBrowser.Location(@"C:\Downloads\game.rar"), PathTools.Parent(ArchiveBrowser.Location(@"C:\Downloads\game.rar", "sub")));
+            Check.Equal(@"C:\Downloads", PathTools.Parent(ArchiveBrowser.Location(@"C:\Downloads\game.rar")));
+
+            List<PathSegment> crumbs = PathTools.Segments(loc, "This PC");
+            Check.Equal("game.rar", crumbs[^3].Label);
+            Check.Equal("sub", crumbs[^2].Label);
+            Check.Equal("deep", crumbs[^1].Label);
+
+            string sampleUnRar = """
+                        Name: sub\deep\leaf.txt
+                         Art: Datei
+                       Größe: 42
+                    Geändert: 2026-12-05 22:06:57,343410600
+                   Attribute: ..A....
+
+                        Name: root.txt
+                         Art: Datei
+                       Größe: 10
+                    Geändert: 2026-12-05 22:06:57,343410600
+                   Attribute: ..A....
+                """;
+            List<ArchiveItem> parsedRar = ArchiveBrowser.ParseUnRarTechnicalOutput(sampleUnRar);
+            Check.Equal(2, parsedRar.Count);
+            List<FileEntry> rootEntries = ArchiveBrowser.BuildDirectoryEntries(@"C:\Downloads\game.rar", "", parsedRar);
+            Check.Equal(2, rootEntries.Count);
+            Check.That(rootEntries.Any(e => e.Kind == EntryKind.Folder && e.Name == "sub"), "implicit folder sub should be synthesized");
+            Check.That(rootEntries.Any(e => e.Kind == EntryKind.File && e.Name == "root.txt" && e.Size == 10), "root file should match");
+
+            string sample7z = """
+                Path = alpha\beta.txt
+                Size = 128
+                Modified = 2026-12-05 22:00:00
+                Folder = -
+                """;
+            List<ArchiveItem> parsed7z = ArchiveBrowser.ParseSevenZipTechnicalOutput(sample7z);
+            Check.Equal(1, parsed7z.Count);
+            Check.Equal(@"alpha\beta.txt", parsed7z[0].RelativePath);
+            Check.Equal(128L, parsed7z[0].Size);
+        });
+
+        yield return ("archive_browser_live_winrar_browse_stage_and_extract_entry_when_installed",
+            "When WinRAR is installed on this PC, ArchiveBrowser lists folders/files inside a real .rar archive, stages a nested file read-only for opening, and extracts selected entries without overwriting.", () =>
+        {
+            ArchiveEngineAvailability detected = ArchiveEngine.Detect();
+            if (!detected.HasWinRar || ArchiveBrowser.FindUnRar(detected.WinRarExecutable) is null)
+                throw new SkipException("WinRAR / UnRAR is not installed on this machine.");
+
+            string dir = Fixtures.TempFolder("archive-browse-rar");
+            string sub = Path.Combine(dir, "docs");
+            Directory.CreateDirectory(sub);
+            string nestedFile = Path.Combine(sub, "readme.txt");
+            File.WriteAllText(nestedFile, "inside rar docs");
+
+            var created = ArchiveEngine.CompressAsync([sub], dir, "bundle", ".rar", ArchiveEngineKind.WinRar, detected).GetAwaiter().GetResult();
+            Check.That(created.Succeeded, created.ErrorMessage ?? "compress failed");
+
+            List<FileEntry> root = ArchiveBrowser.ReadDirectory(ArchiveBrowser.Location(created.OutputPath!), ArchiveEngineKind.WinRar, detected);
+            Check.That(root.Any(e => e.Kind == EntryKind.Folder && e.Name == "docs"), "docs folder should appear at archive root");
+
+            List<FileEntry> insideDocs = ArchiveBrowser.ReadDirectory(ArchiveBrowser.Location(created.OutputPath!, "docs"), ArchiveEngineKind.WinRar, detected);
+            FileEntry? readme = insideDocs.FirstOrDefault(e => e.Kind == EntryKind.File && e.Name == "readme.txt");
+            Check.That(readme is not null, "readme.txt should appear inside docs");
+
+            string stageRoot = Fixtures.TempFolder("archive-stage");
+            string? staged = ArchiveBrowser.StageEntryForOpenAsync(readme!.FullPath, ArchiveEngineKind.WinRar, detected, stageRoot).GetAwaiter().GetResult();
+            Check.That(staged is not null && File.Exists(staged), "staged file should exist");
+            Check.Equal("inside rar docs", File.ReadAllText(staged!));
+            Check.That((File.GetAttributes(staged!) & FileAttributes.ReadOnly) != 0, "staged file must be read-only");
+
+            string extractOut = Fixtures.TempFolder("archive-extract-entry");
+            var extracted = ArchiveBrowser.ExtractEntriesAsync([readme.FullPath], extractOut, ArchiveEngineKind.WinRar, detected).GetAwaiter().GetResult();
+            Check.That(extracted.Succeeded, extracted.ErrorMessage ?? "entry extract failed");
+            Check.Equal("inside rar docs", File.ReadAllText(Path.Combine(extractOut, "docs", "readme.txt")));
+        });
     }
 }

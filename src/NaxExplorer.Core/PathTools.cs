@@ -21,6 +21,12 @@ public static class PathTools
     /// <summary>True for a place Windows lists itself (see <see cref="ShellPrefix"/>), which has no folder on disk.</summary>
     public static bool IsShellPlace(string location) => location.StartsWith(ShellPrefix, StringComparison.OrdinalIgnoreCase);
 
+    /// <summary>The start of a virtual location inside an archive browsed by ArchiveBrowser (e.g. "archive:C:\a.rar|sub").</summary>
+    public const string ArchivePrefix = "archive:";
+
+    /// <summary>True for a virtual location inside a browsed archive.</summary>
+    public static bool IsArchivePlace(string location) => location.StartsWith(ArchivePrefix, StringComparison.OrdinalIgnoreCase);
+
     /// <summary>The place for a name Windows parses, such as "::{GUID}" or "\\SERVER".</summary>
     public static string ShellPlace(string parsingName) => IsShellPlace(parsingName) ? parsingName : ShellPrefix + parsingName;
 
@@ -30,6 +36,12 @@ public static class PathTools
     /// </summary>
     public static string ParsingName(string location)
     {
+        if (IsArchivePlace(location))
+        {
+            string restArchive = location[ArchivePrefix.Length..];
+            int bar = restArchive.IndexOf('|');
+            return bar >= 0 ? restArchive[..bar] : restArchive;
+        }
         if (!IsShellPlace(location)) return location;
         string rest = location[ShellPrefix.Length..];
         bool parsable = rest.StartsWith("::", StringComparison.Ordinal) || rest.StartsWith(@"\\", StringComparison.Ordinal)
@@ -60,6 +72,16 @@ public static class PathTools
     public static string? Parent(string location)
     {
         if (IsThisPc(location)) return null;
+        if (ArchiveBrowser.TrySplit(location, out string archivePath, out string innerPath))
+        {
+            if (innerPath.Length == 0)
+            {
+                string? archiveDir = Path.GetDirectoryName(Trim(archivePath));
+                return string.IsNullOrEmpty(archiveDir) ? ThisPc : archiveDir;
+            }
+            int slash = innerPath.LastIndexOf('\\');
+            return slash > 0 ? ArchiveBrowser.Location(archivePath, innerPath[..slash]) : ArchiveBrowser.Location(archivePath);
+        }
         // The pane knows the parent of a shell place from Windows; This PC is the way back when it does not.
         if (IsShellPlace(location)) return ThisPc;
         string? parent = Path.GetDirectoryName(Trim(location));
@@ -101,6 +123,22 @@ public static class PathTools
     /// </summary>
     public static List<PathSegment> Segments(string location, string thisPcLabel)
     {
+        if (ArchiveBrowser.TrySplit(location, out string archivePath, out string innerPath))
+        {
+            List<PathSegment> archiveSegments = Segments(archivePath, thisPcLabel);
+            if (archiveSegments.Count > 0)
+                archiveSegments[^1] = new PathSegment(archiveSegments[^1].Label, ArchiveBrowser.Location(archivePath));
+            if (innerPath.Length > 0)
+            {
+                string currentInner = "";
+                foreach (string part in innerPath.Split('\\', StringSplitOptions.RemoveEmptyEntries))
+                {
+                    currentInner = currentInner.Length == 0 ? part : currentInner + "\\" + part;
+                    archiveSegments.Add(new PathSegment(part, ArchiveBrowser.Location(archivePath, currentInner)));
+                }
+            }
+            return archiveSegments;
+        }
         var result = new List<PathSegment> { new(thisPcLabel, ThisPc) };
         if (IsThisPc(location)) return result;
         string path = Trim(location);
@@ -143,6 +181,15 @@ public static class PathTools
     public static string TabTitle(string location, string thisPcLabel)
     {
         if (IsThisPc(location)) return thisPcLabel;
+        if (ArchiveBrowser.TrySplit(location, out string archivePath, out string innerPath))
+        {
+            if (innerPath.Length > 0)
+            {
+                int slash = innerPath.LastIndexOf('\\');
+                return slash >= 0 ? innerPath[(slash + 1)..] : innerPath;
+            }
+            return Path.GetFileName(Trim(archivePath));
+        }
         string trimmed = Trim(location);
         string name = Path.GetFileName(trimmed);
         return string.IsNullOrEmpty(name) ? trimmed.TrimEnd('\\') : name;

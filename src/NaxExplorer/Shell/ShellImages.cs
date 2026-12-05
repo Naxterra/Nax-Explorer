@@ -84,6 +84,9 @@ internal static class ShellImages
     /// <summary>Gets one image on the calling thread, which must be an STA thread.</summary>
     public static ImagePixels? Get(string path, int size, bool thumbnail)
     {
+        // Virtual archive entries do not exist on disk: get their extension or folder icon via SHGetFileInfo without touching disk.
+        if (Core.PathTools.IsArchivePlace(path))
+            return GetVirtualArchiveIcon(path, size);
         // Making a thumbnail of an online-only cloud file or a cloud folder could hydrate online files, so use its icon.
         if (thumbnail && ShouldAvoidThumbnail(path)) thumbnail = false;
         Guid riid = Native.IID_IShellItem;
@@ -164,5 +167,54 @@ internal static class ShellImages
         uint attributes = folder ? 0x10u /* FILE_ATTRIBUTE_DIRECTORY */ : 0x80u /* FILE_ATTRIBUTE_NORMAL */;
         Native.SHGetFileInfo(nameOrExtension, attributes, ref info, (uint)Marshal.SizeOf<Native.SHFILEINFO>(), Native.SHGFI_TYPENAME | Native.SHGFI_USEFILEATTRIBUTES);
         return info.szTypeName ?? "";
+    }
+
+    private const uint SHGFI_ICON = 0x000000100;
+    private const uint SHGFI_SMALLICON = 0x000000001;
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct ICONINFO
+    {
+        public int fIcon;
+        public int xHotspot;
+        public int yHotspot;
+        public IntPtr hbmMask;
+        public IntPtr hbmColor;
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetIconInfo(IntPtr hIcon, out ICONINFO piconinfo);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool DestroyIcon(IntPtr hIcon);
+
+    private static ImagePixels? GetVirtualArchiveIcon(string archiveLocation, int size)
+    {
+        string inner = Core.ArchiveBrowser.TrySplit(archiveLocation, out _, out string rel) ? rel : "";
+        string ext = Path.GetExtension(inner);
+        bool isFolder = string.IsNullOrEmpty(ext);
+        string probe = isFolder ? "folder" : "file" + ext;
+        uint attributes = isFolder ? 0x10u : 0x80u;
+        uint flags = SHGFI_ICON | Native.SHGFI_USEFILEATTRIBUTES | (size <= 20 ? SHGFI_SMALLICON : 0u);
+        var info = new Native.SHFILEINFO();
+        if (Native.SHGetFileInfo(probe, attributes, ref info, (uint)Marshal.SizeOf<Native.SHFILEINFO>(), flags) == IntPtr.Zero || info.hIcon == IntPtr.Zero)
+            return null;
+        try
+        {
+            if (!GetIconInfo(info.hIcon, out ICONINFO iconInfo)) return null;
+            try
+            {
+                return iconInfo.hbmColor != IntPtr.Zero ? Read(iconInfo.hbmColor) : null;
+            }
+            finally
+            {
+                if (iconInfo.hbmColor != IntPtr.Zero) Native.DeleteObject(iconInfo.hbmColor);
+                if (iconInfo.hbmMask != IntPtr.Zero) Native.DeleteObject(iconInfo.hbmMask);
+            }
+        }
+        finally
+        {
+            DestroyIcon(info.hIcon);
+        }
     }
 }

@@ -59,7 +59,11 @@ public partial class App : Application
         {
             // Started at sign-in only to catch Explorer windows: no window until one is needed.
             if (!Program.Background) OpenWindow(Program.StartPath);
-            _ = Task.Run(() => CompressedFolders.CleanupStagedFiles());
+            _ = Task.Run(() =>
+        {
+            CompressedFolders.CleanupStagedFiles();
+            ArchiveBrowser.CleanupStagedFiles();
+        });
             Search.Start(Settings);
             Shell.ExplorerIntegration.Repair(Settings);
             // Without the setting a start at sign-in has nothing to do, and the app ends again at once.
