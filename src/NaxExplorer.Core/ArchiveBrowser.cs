@@ -174,7 +174,7 @@ public static partial class ArchiveBrowser
     /// Extracts a single file entry from an archive into a unique read-only temp path so it can be opened in the
     /// built-in image viewer or its default Windows application without locking the source archive.
     /// </summary>
-    public static async Task<string?> StageEntryForOpenAsync(
+    public static async Task<ArchiveOperationResult> StageEntryForOpenAsync(
         string entryLocation,
         ArchiveEngineKind kind,
         ArchiveEngineAvailability? availability = null,
@@ -182,12 +182,13 @@ public static partial class ArchiveBrowser
         CancellationToken token = default)
     {
         if (!TrySplit(entryLocation, out string archivePath, out string innerPath) || innerPath.Length == 0)
-            return null;
-        if (!File.Exists(archivePath)) return null;
+            return new(false, null, "Not an archive entry.");
+        if (!File.Exists(archivePath))
+            return new(false, null, "Archive file was not found.");
 
         string leafName = Path.GetFileName(innerPath);
         if (string.IsNullOrWhiteSpace(leafName) || !IsSafeLeafName(leafName))
-            return null;
+            return new(false, null, "Archive entry has an unsafe filename.");
 
         string root = tempRoot ?? DefaultTempRoot;
         string stageDir = Path.Combine(root, Guid.NewGuid().ToString("N")[..12]);
@@ -198,7 +199,7 @@ public static partial class ArchiveBrowser
         if (!extracted.Succeeded)
         {
             TryDeleteDirectory(stageDir);
-            return null;
+            return new(false, null, extracted.ErrorMessage ?? "Could not extract archive entry.");
         }
 
         string stagedFile = Path.Combine(stageDir, leafName);
@@ -209,13 +210,13 @@ public static partial class ArchiveBrowser
             if (stagedFile.Length == 0)
             {
                 TryDeleteDirectory(stageDir);
-                return null;
+                return new(false, null, "Archive entry was not extracted.");
             }
         }
 
         PropagateZoneIdentifier(archivePath, stagedFile);
         try { File.SetAttributes(stagedFile, FileAttributes.ReadOnly); } catch { }
-        return stagedFile;
+        return new(true, stagedFile, null);
     }
 
     /// <summary>Extracts one or more archive entries (files or subfolders) into <paramref name="destinationDirectory"/> without silent overwrites.</summary>
@@ -261,10 +262,19 @@ public static partial class ArchiveBrowser
         {
             string destWithSlash = destinationDirectory.EndsWith('\\') ? destinationDirectory : destinationDirectory + "\\";
             // -or auto-renames collisions instead of silently overwriting existing files; -p- never hangs on passwords.
-            var args = new List<string> { flatten ? "e" : "x", "-or", "-p-", "-inul", archivePath };
+            var args = new List<string> { flatten ? "e" : "x", "-or", "-p-", archivePath };
             args.AddRange(innerPaths);
             args.Add(destWithSlash);
-            return await RunProcessOutputAsync(unrar, args, destinationDirectory, oemEncoding: true, token);
+            (ArchiveOperationResult res, int exitCode) = await RunProcessWithCodeAsync(unrar, args, destinationDirectory, oemEncoding: true, token);
+            // Exit code 11 = wrong/missing password: let WinRAR's GUI prompt for the password interactively.
+            if (!res.Succeeded && exitCode == 11 && detected.HasWinRar)
+            {
+                var guiArgs = new List<string> { flatten ? "e" : "x", "-or", archivePath };
+                guiArgs.AddRange(innerPaths);
+                guiArgs.Add(destWithSlash);
+                (res, _) = await RunProcessWithCodeAsync(detected.WinRarExecutable!, guiArgs, destinationDirectory, oemEncoding: true, token);
+            }
+            return res;
         }
 
         if (detected.HasSevenZip)
@@ -520,6 +530,12 @@ public static partial class ArchiveBrowser
 
     private static async Task<ArchiveOperationResult> RunProcessOutputAsync(string executable, IReadOnlyList<string> arguments, string outputPath, bool oemEncoding, CancellationToken token)
     {
+        (ArchiveOperationResult res, _) = await RunProcessWithCodeAsync(executable, arguments, outputPath, oemEncoding, token);
+        return res;
+    }
+
+    private static async Task<(ArchiveOperationResult Result, int ExitCode)> RunProcessWithCodeAsync(string executable, IReadOnlyList<string> arguments, string outputPath, bool oemEncoding, CancellationToken token)
+    {
         Process? process = null;
         try
         {
@@ -536,25 +552,29 @@ public static partial class ArchiveBrowser
             };
             foreach (string arg in arguments) start.ArgumentList.Add(arg);
             process = Process.Start(start);
-            if (process is null) return new(false, null, "Could not start archive tool.");
+            if (process is null) return (new(false, null, "Could not start archive tool."), -1);
             process.StandardInput.Close();
             Task<string> stderrTask = process.StandardError.ReadToEndAsync(token);
             Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(token);
             await process.WaitForExitAsync(token);
             string stderr = (await stderrTask).Trim();
-            _ = await stdoutTask;
-            return process.ExitCode == 0
-                ? new(true, outputPath, null)
-                : new(false, null, string.IsNullOrEmpty(stderr) ? $"Archive tool exited with code {process.ExitCode}." : stderr);
+            string stdout = (await stdoutTask).Trim();
+            if (process.ExitCode == 0)
+                return (new(true, outputPath, null), 0);
+            string detail = !string.IsNullOrEmpty(stderr) ? stderr : !string.IsNullOrEmpty(stdout) ? stdout : $"Archive tool exited with code {process.ExitCode}.";
+            // Keep InfoBar message compact (last 2 non-empty lines).
+            string[] lines = detail.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            string compact = lines.Length > 2 ? string.Join(" ", lines[^2..]) : string.Join(" ", lines);
+            return (new(false, null, compact), process.ExitCode);
         }
         catch (OperationCanceledException)
         {
             try { if (process is { HasExited: false }) process.Kill(entireProcessTree: true); } catch { }
-            return new(false, null, "Operation cancelled.");
+            return (new(false, null, "Operation cancelled."), -1);
         }
         catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception)
         {
-            return new(false, null, ex.Message);
+            return (new(false, null, ex.Message), -1);
         }
         finally
         {

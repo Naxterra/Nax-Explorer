@@ -275,10 +275,10 @@ internal static class IntegrationAndArchiveTests
             Check.That(readme is not null, "readme.txt should appear inside docs");
 
             string stageRoot = Fixtures.TempFolder("archive-stage");
-            string? staged = ArchiveBrowser.StageEntryForOpenAsync(readme!.FullPath, ArchiveEngineKind.WinRar, detected, stageRoot).GetAwaiter().GetResult();
-            Check.That(staged is not null && File.Exists(staged), "staged file should exist");
-            Check.Equal("inside rar docs", File.ReadAllText(staged!));
-            Check.That((File.GetAttributes(staged!) & FileAttributes.ReadOnly) != 0, "staged file must be read-only");
+            ArchiveOperationResult stagedResult = ArchiveBrowser.StageEntryForOpenAsync(readme!.FullPath, ArchiveEngineKind.WinRar, detected, stageRoot).GetAwaiter().GetResult();
+            Check.That(stagedResult.Succeeded && stagedResult.OutputPath is not null && File.Exists(stagedResult.OutputPath), stagedResult.ErrorMessage ?? "staged file should exist");
+            Check.Equal("inside rar docs", File.ReadAllText(stagedResult.OutputPath!));
+            Check.That((File.GetAttributes(stagedResult.OutputPath!) & FileAttributes.ReadOnly) != 0, "staged file must be read-only");
 
             string extractOut = Fixtures.TempFolder("archive-extract-entry");
             var extracted = ArchiveBrowser.ExtractEntriesAsync([readme.FullPath], extractOut, ArchiveEngineKind.WinRar, detected).GetAwaiter().GetResult();

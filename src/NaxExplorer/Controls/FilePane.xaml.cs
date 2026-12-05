@@ -1945,17 +1945,19 @@ public sealed partial class FilePane : UserControl
 
     private async Task OpenArchiveEntryAsync(FileItem item)
     {
+        LoadingBar.Visibility = Visibility.Visible;
         try
         {
             ArchiveEngineAvailability detected = ArchiveEngine.Detect(Settings.SevenZipPath, Settings.WinRarPath);
             ArchiveEngineKind active = ArchiveEngine.ResolveActive(Settings, detected);
-            string? staged = await ArchiveBrowser.StageEntryForOpenAsync(item.Entry.FullPath, active, detected);
+            ArchiveOperationResult stagedResult = await ArchiveBrowser.StageEntryForOpenAsync(item.Entry.FullPath, active, detected);
             if (_closed) return;
-            if (staged is null)
+            if (!stagedResult.Succeeded || string.IsNullOrEmpty(stagedResult.OutputPath))
             {
-                _owner.ShowMessage(Loc.F("OpenFailed", item.Entry.Name), InfoBarSeverity.Error);
+                _owner.ShowMessage(stagedResult.ErrorMessage ?? Loc.F("OpenFailed", item.Entry.Name), InfoBarSeverity.Error);
                 return;
             }
+            string staged = stagedResult.OutputPath;
             if (CompressedFolders.IsZip(staged))
             {
                 await NavigateAsync(CompressedFolders.Location(staged));
@@ -1978,6 +1980,10 @@ public sealed partial class FilePane : UserControl
         {
             CrashLog.Write(ex);
             if (!_closed) _owner.ShowMessage(Loc.F("OpenFailed", item.Entry.Name), InfoBarSeverity.Error);
+        }
+        finally
+        {
+            if (!_closed && _loadCts is null) LoadingBar.Visibility = Visibility.Collapsed;
         }
     }
 
