@@ -18,14 +18,51 @@ public static class ContextMenuFilter
         ExplorerReplacement.Verb,
     };
 
-    public static bool IsExcludedVerb(string? verb, bool hideWindowsStartPin, bool hideWindowsExtract)
+    public static bool IsExcludedVerb(string? verb, bool hideWindowsStartPin, bool hideWindowsExtract, bool hideArchiveExtensions = false)
     {
         if (string.IsNullOrEmpty(verb)) return false;
         if (ExcludedVerbs.Contains(verb)) return true;
         if (hideWindowsStartPin && string.Equals(verb, "pintostartscreen", StringComparison.OrdinalIgnoreCase)) return true;
         if (hideWindowsExtract && (string.Equals(verb, "extract", StringComparison.OrdinalIgnoreCase)
-            || string.Equals(verb, "extractall", StringComparison.OrdinalIgnoreCase))) return true;
+            || string.Equals(verb, "extractall", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(verb, "Windows.CompressedFolder.extract", StringComparison.OrdinalIgnoreCase))) return true;
+        if (hideArchiveExtensions && IsArchiveExtensionVerb(verb)) return true;
         return false;
+    }
+
+    private static bool IsArchiveExtensionVerb(string verb) =>
+        verb.StartsWith("WinRAR", StringComparison.OrdinalIgnoreCase)
+        || verb.StartsWith("7-Zip", StringComparison.OrdinalIgnoreCase)
+        || verb.StartsWith("SevenZip", StringComparison.OrdinalIgnoreCase)
+        || string.Equals(verb, "Windows.CompressToZip", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// True when a merged shell menu entry belongs to WinRAR's or 7-Zip's shell extension and would duplicate
+    /// Nax Explorer's own compact Archive submenu.
+    /// </summary>
+    public static bool IsArchiveExtensionEntry(string? verb, string text, bool hasChildren)
+    {
+        if (!string.IsNullOrEmpty(verb) && IsArchiveExtensionVerb(verb)) return true;
+        string clean = text.Replace("&", "", StringComparison.Ordinal).Trim();
+        if (clean.Length == 0) return false;
+        if (hasChildren && (string.Equals(clean, "WinRAR", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(clean, "7-Zip", StringComparison.OrdinalIgnoreCase)))
+            return true;
+        // WinRAR non-cascaded flat shell extension items (English and German).
+        return clean.StartsWith("Add to archive", StringComparison.OrdinalIgnoreCase)
+            || clean.StartsWith("Zum Archiv hinzufügen", StringComparison.OrdinalIgnoreCase)
+            || clean.StartsWith("Extract files", StringComparison.OrdinalIgnoreCase)
+            || clean.StartsWith("Dateien entpacken", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(clean, "Extract Here", StringComparison.OrdinalIgnoreCase)
+            || string.Equals(clean, "Hier entpacken", StringComparison.OrdinalIgnoreCase)
+            || clean.StartsWith("Extract to ", StringComparison.OrdinalIgnoreCase)
+            || clean.StartsWith("Entpacken nach ", StringComparison.OrdinalIgnoreCase)
+            || ((clean.StartsWith("Add to \"", StringComparison.OrdinalIgnoreCase)
+                || clean.StartsWith("Zu \"", StringComparison.OrdinalIgnoreCase)
+                || clean.StartsWith("Compress and email", StringComparison.OrdinalIgnoreCase)
+                || clean.StartsWith("Packen und als E-Mail", StringComparison.OrdinalIgnoreCase))
+                && (clean.Contains(".rar", StringComparison.OrdinalIgnoreCase)
+                    || clean.Contains(".zip", StringComparison.OrdinalIgnoreCase)));
     }
 
     /// <summary>
@@ -42,7 +79,8 @@ public static class ContextMenuFilter
         Func<T, IReadOnlyList<T>, T> withChildren,
         bool promoteOpenWith,
         bool hideWindowsStartPin,
-        bool hideWindowsExtract) where T : class
+        bool hideWindowsExtract,
+        bool hideArchiveExtensions = false) where T : class
     {
         T? promoted = null;
         List<T> filtered = FilterLevel(
@@ -57,6 +95,7 @@ public static class ContextMenuFilter
             promoteOpenWith,
             hideWindowsStartPin,
             hideWindowsExtract,
+            hideArchiveExtensions,
             ref promoted);
         return (promoted, filtered);
     }
@@ -73,6 +112,7 @@ public static class ContextMenuFilter
         bool promoteOpenWith,
         bool hideWindowsStartPin,
         bool hideWindowsExtract,
+        bool hideArchiveExtensions,
         ref T? promoted) where T : class
     {
         var result = new List<T>();
@@ -83,10 +123,14 @@ public static class ContextMenuFilter
                 if (result.Count > 0 && !isSeparator(result[^1])) result.Add(entry);
                 continue;
             }
-            if (IsExcludedVerb(getVerb(entry), hideWindowsStartPin, hideWindowsExtract)) continue;
-            if (getText(entry).Length == 0) continue;
+            string? verb = getVerb(entry);
+            string text = getText(entry);
+            if (IsExcludedVerb(verb, hideWindowsStartPin, hideWindowsExtract, hideArchiveExtensions)) continue;
+            if (text.Length == 0) continue;
 
             IReadOnlyList<T> rawChildren = getChildren(entry);
+            if (hideArchiveExtensions && isTopLevel && IsArchiveExtensionEntry(verb, text, rawChildren.Count > 0))
+                continue;
             T candidate = entry;
             if (rawChildren.Count > 0)
             {
@@ -103,6 +147,7 @@ public static class ContextMenuFilter
                     promoteOpenWith: false,
                     hideWindowsStartPin,
                     hideWindowsExtract,
+                    hideArchiveExtensions,
                     ref ignored);
                 if (keptChildren.Count == 0) continue;
                 candidate = withChildren(entry, keptChildren);

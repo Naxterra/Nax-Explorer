@@ -591,9 +591,11 @@ public sealed partial class FilePane : UserControl
         string? resolvedLocation = null;
         string? error = null;
         ListingOptions listing = Listing;
+        SortColumn sort = tab.Sort;
+        bool descending = tab.Descending;
         try
         {
-            (entries, shellParent, resolvedLocation) = await ReadEntriesAsync(location, listing, cts.Token);
+            (entries, shellParent, resolvedLocation) = await ReadEntriesAsync(location, listing, sort, descending, cts.Token);
         }
         catch (OperationCanceledException)
         {
@@ -637,7 +639,7 @@ public sealed partial class FilePane : UserControl
         }
         _entries = entries;
         _owner.OnPaneReloaded(this);
-        ShowEntries(tab.Selection);
+        ShowEntries(tab.Selection, alreadySorted: _tab.Sort == sort && _tab.Descending == descending);
         if (error is not null) ShowEmpty("", error);
         StartWatcher(location);
         UpdateFreeSpace(location);
@@ -652,27 +654,45 @@ public sealed partial class FilePane : UserControl
     /// Reads a place: the drives for This PC, Windows' own list for a shell place, the folder otherwise. Returns any
     /// shell parent and resolved backing location so the caller updates tab state only after staleness checks pass.
     /// </summary>
-    private static async Task<(List<FileEntry> Entries, string? ShellParent, string? ResolvedLocation)> ReadEntriesAsync(string location, ListingOptions listing, CancellationToken token)
+    private static async Task<(List<FileEntry> Entries, string? ShellParent, string? ResolvedLocation)> ReadEntriesAsync(string location, ListingOptions listing, SortColumn sort, bool descending, CancellationToken token)
     {
         if (PathTools.IsShellPlace(location))
         {
             ShellListing shell = await ShellFolderReader.ReadAsync(location, listing.ShowHidden, token);
             token.ThrowIfCancellationRequested();
+            await Task.Run(() => EntrySorter.Sort(shell.Entries, sort, descending), token);
             return (shell.Entries, shell.Parent, shell.ResolvedLocation);
         }
-        return (await Task.Run(() => PathTools.IsThisPc(location) ? DirectoryReader.ReadDrives() : DirectoryReader.Read(location, listing, token), token), null, null);
+        List<FileEntry> entries = await Task.Run(() =>
+        {
+            List<FileEntry> list = PathTools.IsThisPc(location) ? DirectoryReader.ReadDrives() : DirectoryReader.Read(location, listing, token);
+            token.ThrowIfCancellationRequested();
+            EntrySorter.Sort(list, sort, descending);
+            return list;
+        }, token);
+        return (entries, null, null);
     }
 
     /// <summary>Set by the window for the pane that should take the keyboard focus when its first folder is shown.</summary>
     internal bool FocusAfterFirstLoad { get; set; }
 
-    private void ShowEntries(IReadOnlyList<string> select)
+    private void ShowEntries(IReadOnlyList<string> select, bool alreadySorted = false)
     {
-        var sorted = _entries.ToList();
-        EntrySorter.Sort(sorted, _tab.Sort, _tab.Descending);
+        List<FileEntry> sorted;
+        if (alreadySorted)
+        {
+            sorted = _entries;
+        }
+        else
+        {
+            sorted = _entries.ToList();
+            EntrySorter.Sort(sorted, _tab.Sort, _tab.Descending);
+        }
         ItemStyle style = RowStyle;
         HashSet<string> cut = _owner.CutPaths;
-        _all = sorted.Select(e => new FileItem(e, style) { IsCut = cut.Contains(e.FullPath) }).ToList();
+        _all = new List<FileItem>(sorted.Count);
+        foreach (FileEntry e in sorted)
+            _all.Add(new FileItem(e, style) { IsCut = cut.Contains(e.FullPath) });
         ApplyFilter(select);
     }
 
@@ -707,12 +727,16 @@ public sealed partial class FilePane : UserControl
         ListViewBase list = CurrentList;
         var wanted = new HashSet<string>(paths, StringComparer.OrdinalIgnoreCase);
         FileItem? first = null;
-        foreach (FileItem item in _items)
+        var indices = new List<int>(Math.Min(paths.Count, _items.Count));
+        for (int i = 0; i < _items.Count; i++)
         {
+            FileItem item = _items[i];
             if (!wanted.Contains(item.Entry.FullPath)) continue;
             first ??= item;
-            list.SelectedItems.Add(item);
+            indices.Add(i);
         }
+        foreach ((int start, uint length) in SelectionRuns.FromIndices(indices))
+            list.SelectRange(new Microsoft.UI.Xaml.Data.ItemIndexRange(start, length));
         if (scroll && first is not null) list.ScrollIntoView(first, ScrollIntoViewAlignment.Default);
     }
 
@@ -870,9 +894,11 @@ public sealed partial class FilePane : UserControl
         List<FileEntry> fresh;
         string? shellParent = null;
         string? resolvedLocation = null;
+        SortColumn sort = tab.Sort;
+        bool descending = tab.Descending;
         try
         {
-            (fresh, shellParent, resolvedLocation) = await ReadEntriesAsync(location, listing, CancellationToken.None);
+            (fresh, shellParent, resolvedLocation) = await ReadEntriesAsync(location, listing, sort, descending, CancellationToken.None);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -2001,7 +2027,7 @@ public sealed partial class FilePane : UserControl
     }
 
     /// <summary>Checks a copy or move, then runs it with the app's own windows. Returns false when it did not start.</summary>
-    private async Task<bool> CheckedTransfer(IReadOnlyList<string> paths, string target, bool move)
+    private async Task<bool> CheckedTransfer(IReadOnlyList<string> paths, string target, bool move, bool allowExternalHandoff = true)
     {
         if (RefuseShellItems(paths) || PathTools.IsShellPlace(target)) return false;
         if (move && paths.Any(CompressedFolders.IsStagedLocation))
@@ -2018,7 +2044,7 @@ public sealed partial class FilePane : UserControl
             case TransferProblem.Nothing:
                 return false;
         }
-        return await _owner.TransferAsync(paths, target, move);
+        return await _owner.TransferAsync(paths, target, move, allowExternalHandoff);
     }
 
     internal async void Delete(bool permanently)
@@ -2507,7 +2533,7 @@ public sealed partial class FilePane : UserControl
         {
             menu.Items.Add(Item("Cut", "", () => Copy(cut: true), "Ctrl+X"));
             menu.Items.Add(Item("Copy", "", () => Copy(cut: false), "Ctrl+C"));
-            if (!several && CompressedFolders.IsZip(item.Entry.FullPath)) menu.Items.Add(Tagged(Item("ExtractAll", "", () => ExtractToFolder(item.Entry.FullPath)), ShellMenuMerge.ExtractTag));
+            if (BuildArchiveMenu(item, several) is { } archiveMenu) menu.Items.Add(archiveMenu);
         }
         if (container && !several) menu.Items.Add(Item("PasteInto", "", () => Paste(item.Entry.FullPath), enabled: FileClipboard.HasFiles));
         menu.Items.Add(Item("CopyPath", "", CopyPaths, "Ctrl+Shift+C"));
@@ -2533,6 +2559,128 @@ public sealed partial class FilePane : UserControl
         menu.Items.Add(new MenuFlyoutSeparator());
         menu.Items.Add(Tagged(Item("Properties", "", ShowProperties, "Alt+Enter"), ShellMenuMerge.PropertiesTag));
         return menu;
+    }
+
+    private MenuFlyoutSubItem? BuildArchiveMenu(FileItem item, bool several)
+    {
+        if (PathTools.IsShellPlace(item.Entry.FullPath) || PathTools.IsThisPc(item.Entry.FullPath)) return null;
+        ArchiveEngineAvailability detected = ArchiveEngine.Detect(Settings.SevenZipPath, Settings.WinRarPath);
+        ArchiveEngineKind active = ArchiveEngine.ResolveActive(Settings, detected);
+        string? parentDir = Path.GetDirectoryName(item.Entry.FullPath.TrimEnd('\\', '/'));
+        if (string.IsNullOrEmpty(parentDir)) return null;
+
+        var sub = new MenuFlyoutSubItem
+        {
+            Text = Loc.T("ArchiveMenu"),
+            Icon = new FontIcon { Glyph = "" },
+            Tag = ShellMenuMerge.ArchiveTag,
+        };
+
+        if (!several && item.Entry.Kind == EntryKind.File && ArchiveEngine.IsSupportedArchive(item.Entry.FullPath, active))
+        {
+            string archivePath = item.Entry.FullPath;
+            string stem = Path.GetFileNameWithoutExtension(archivePath);
+            sub.Items.Add(new MenuFlyoutItem
+            {
+                Text = Loc.T("ExtractHere"),
+                Icon = new FontIcon { Glyph = "" },
+            });
+            ((MenuFlyoutItem)sub.Items[^1]).Click += (_, _) => _ = ExtractWithEngineAsync(archivePath, parentDir, active, detected);
+
+            var toSubfolder = new MenuFlyoutItem
+            {
+                Text = Loc.F("ExtractToNamedFolder", stem),
+                Icon = new FontIcon { Glyph = "" },
+            };
+            toSubfolder.Click += (_, _) => _ = ExtractWithEngineAsync(archivePath, ArchiveEngine.UniqueFolderPath(parentDir, stem), active, detected);
+            sub.Items.Add(toSubfolder);
+
+            var choose = new MenuFlyoutItem
+            {
+                Text = Loc.T("ExtractToFolder"),
+                Icon = new FontIcon { Glyph = "" },
+            };
+            choose.Click += (_, _) =>
+            {
+                if (active == ArchiveEngineKind.Windows && CompressedFolders.IsZip(archivePath)) ExtractToFolder(archivePath);
+                else _ = ExtractToChosenFolderAsync(archivePath, active, detected);
+            };
+            sub.Items.Add(choose);
+            sub.Items.Add(new MenuFlyoutSeparator());
+        }
+
+        IReadOnlyList<string> selectedPaths = SelectedPaths;
+        if (selectedPaths.Count == 0) selectedPaths = new[] { item.Entry.FullPath };
+        string baseName = selectedPaths.Count == 1
+            ? (Directory.Exists(selectedPaths[0]) ? Path.GetFileName(selectedPaths[0].TrimEnd('\\', '/')) : Path.GetFileNameWithoutExtension(selectedPaths[0]))
+            : Path.GetFileName(parentDir.TrimEnd('\\', '/'));
+        if (string.IsNullOrWhiteSpace(baseName)) baseName = "Archive";
+
+        if (active == ArchiveEngineKind.WinRar)
+        {
+            var rarItem = new MenuFlyoutItem { Text = Loc.F("CompressToArchive", baseName + ".rar"), Icon = new FontIcon { Glyph = "" } };
+            rarItem.Click += (_, _) => _ = CompressWithEngineAsync(selectedPaths, parentDir, baseName, ".rar", active, detected);
+            sub.Items.Add(rarItem);
+        }
+        else if (active == ArchiveEngineKind.SevenZip)
+        {
+            var sevenZItem = new MenuFlyoutItem { Text = Loc.F("CompressToArchive", baseName + ".7z"), Icon = new FontIcon { Glyph = "" } };
+            sevenZItem.Click += (_, _) => _ = CompressWithEngineAsync(selectedPaths, parentDir, baseName, ".7z", active, detected);
+            sub.Items.Add(sevenZItem);
+        }
+
+        var zipItem = new MenuFlyoutItem { Text = Loc.F("CompressToArchive", baseName + ".zip"), Icon = new FontIcon { Glyph = "" } };
+        zipItem.Click += (_, _) => _ = CompressWithEngineAsync(selectedPaths, parentDir, baseName, ".zip", active, detected);
+        sub.Items.Add(zipItem);
+
+        return sub.Items.Count > 0 ? sub : null;
+    }
+
+    private async Task ExtractToChosenFolderAsync(string archivePath, ArchiveEngineKind kind, ArchiveEngineAvailability detected)
+    {
+        if (await _owner.ChooseFolderAsync(false, new[] { archivePath }, Path.GetDirectoryName(archivePath)) is not { } target) return;
+        await ExtractWithEngineAsync(archivePath, target, kind, detected);
+    }
+
+    private async Task ExtractWithEngineAsync(string archivePath, string destination, ArchiveEngineKind kind, ArchiveEngineAvailability detected)
+    {
+        try
+        {
+            ArchiveOperationResult result = await ArchiveEngine.ExtractAsync(archivePath, destination, kind, detected);
+            if (_closed) return;
+            if (!result.Succeeded)
+            {
+                _owner.ShowMessage(result.ErrorMessage ?? Loc.T("ArchiveOperationFailed"), InfoBarSeverity.Error);
+                return;
+            }
+            _owner.RefreshPanesShowing(destination);
+            if (Path.GetDirectoryName(destination.TrimEnd('\\', '/')) is { } parent) _owner.RefreshPanesShowing(parent);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            CrashLog.Write(ex);
+            if (!_closed) _owner.ShowMessage(ex.Message, InfoBarSeverity.Error);
+        }
+    }
+
+    private async Task CompressWithEngineAsync(IReadOnlyList<string> sources, string destinationDir, string baseName, string extension, ArchiveEngineKind kind, ArchiveEngineAvailability detected)
+    {
+        try
+        {
+            ArchiveOperationResult result = await ArchiveEngine.CompressAsync(sources, destinationDir, baseName, extension, kind, detected);
+            if (_closed) return;
+            if (!result.Succeeded)
+            {
+                _owner.ShowMessage(result.ErrorMessage ?? Loc.T("ArchiveOperationFailed"), InfoBarSeverity.Error);
+                return;
+            }
+            _owner.RefreshPanesShowing(destinationDir);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            CrashLog.Write(ex);
+            if (!_closed) _owner.ShowMessage(ex.Message, InfoBarSeverity.Error);
+        }
     }
 
     private MenuFlyout BuildBackgroundMenu()
@@ -2890,7 +3038,7 @@ public sealed partial class FilePane : UserControl
             {
                 // External Move drops must report Move only after the transfer actually succeeds, so an external
                 // drag source can never delete files that were cancelled or failed in Nax Explorer.
-                bool completed = await CheckedTransfer(paths, target, move);
+                bool completed = await CheckedTransfer(paths, target, move, allowExternalHandoff: false);
                 e.AcceptedOperation = completed ? DataPackageOperation.Move : DataPackageOperation.None;
                 InteractionTrace.Record("drop-complete", dropStarted, new { Completed = completed, Move = move });
                 return;

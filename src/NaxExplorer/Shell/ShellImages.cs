@@ -8,55 +8,77 @@ internal sealed record ImagePixels(int Width, int Height, byte[] Bgra);
 
 /// <summary>
 /// Gets icons and thumbnails from Windows, the same ones Explorer shows, including thumbnails of videos, PDFs and
-/// Office files. Requests run on two background STA threads, newest first, so the rows on screen are served before
-/// rows that were scrolled past; a request whose row left the screen is skipped.
+/// Office files. Icons run on a dedicated fast STA lane and thumbnails run on a separate multi-thread STA pool, newest
+/// first, so slow video/PDF thumbnail handlers never starve Details-view icons and scrolled-past rows are skipped.
 /// </summary>
 internal static class ShellImages
 {
     private sealed record Request(string Path, int Size, bool Thumbnail, Func<bool> StillWanted, Action<ImagePixels?> Done);
 
-    private static readonly ConcurrentStack<Request> Pending = new();
-    private static readonly SemaphoreSlim Signal = new(0);
-    private static int _started;
+    private sealed class Lane
+    {
+        private readonly ConcurrentStack<Request> _pending = new();
+        private readonly SemaphoreSlim _signal = new(0);
+        private int _started;
+        private readonly string _name;
+        private readonly int _workers;
+        private readonly ThreadPriority _priority;
+
+        public Lane(string name, int workers, ThreadPriority priority)
+        {
+            _name = name;
+            _workers = workers;
+            _priority = priority;
+        }
+
+        public void Enqueue(Request request)
+        {
+            if (Interlocked.Exchange(ref _started, 1) == 0)
+            {
+                for (int i = 0; i < _workers; i++)
+                {
+                    var thread = new Thread(Work) { IsBackground = true, Name = $"{_name} {i}", Priority = _priority };
+                    thread.SetApartmentState(ApartmentState.STA);
+                    thread.Start();
+                }
+            }
+            _pending.Push(request);
+            _signal.Release();
+        }
+
+        private void Work()
+        {
+            while (true)
+            {
+                _signal.Wait();
+                if (!_pending.TryPop(out Request? request)) continue;
+                if (!request.StillWanted())
+                {
+                    // The row left the screen; the caller asks again when it comes back.
+                    request.Done(null);
+                    continue;
+                }
+                ImagePixels? pixels = null;
+                try
+                {
+                    pixels = Get(request.Path, request.Size, request.Thumbnail);
+                }
+                catch (Exception ex) when (ex is COMException or ArgumentException or InvalidCastException or UnauthorizedAccessException)
+                {
+                    // A broken thumbnail handler gives no picture, never a crash.
+                }
+                request.Done(pixels);
+            }
+        }
+    }
+
+    private static readonly Lane IconLane = new("Shell icons", workers: 1, ThreadPriority.Normal);
+    private static readonly Lane ThumbnailLane = new("Shell thumbnails", workers: Math.Clamp(Environment.ProcessorCount / 2, 2, 4), ThreadPriority.BelowNormal);
 
     public static void Enqueue(string path, int size, bool thumbnail, Func<bool> stillWanted, Action<ImagePixels?> done)
     {
-        if (Interlocked.Exchange(ref _started, 1) == 0)
-        {
-            for (int i = 0; i < 2; i++)
-            {
-                var thread = new Thread(Work) { IsBackground = true, Name = "Shell images " + i, Priority = ThreadPriority.BelowNormal };
-                thread.SetApartmentState(ApartmentState.STA);
-                thread.Start();
-            }
-        }
-        Pending.Push(new Request(path, size, thumbnail, stillWanted, done));
-        Signal.Release();
-    }
-
-    private static void Work()
-    {
-        while (true)
-        {
-            Signal.Wait();
-            if (!Pending.TryPop(out Request? request)) continue;
-            if (!request.StillWanted())
-            {
-                // The row left the screen; the caller asks again when it comes back.
-                request.Done(null);
-                continue;
-            }
-            ImagePixels? pixels = null;
-            try
-            {
-                pixels = Get(request.Path, request.Size, request.Thumbnail);
-            }
-            catch (Exception ex) when (ex is COMException or ArgumentException or InvalidCastException or UnauthorizedAccessException)
-            {
-                // A broken thumbnail handler gives no picture, never a crash.
-            }
-            request.Done(pixels);
-        }
+        var request = new Request(path, size, thumbnail, stillWanted, done);
+        (thumbnail ? ThumbnailLane : IconLane).Enqueue(request);
     }
 
     /// <summary>Gets one image on the calling thread, which must be an STA thread.</summary>

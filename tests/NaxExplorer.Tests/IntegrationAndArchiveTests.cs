@@ -1,0 +1,207 @@
+using System.Buffers.Binary;
+using System.IO.Compression;
+using System.IO.Pipes;
+using System.Text;
+using NaxExplorer.Core;
+
+namespace NaxExplorer.Tests;
+
+internal static class IntegrationAndArchiveTests
+{
+    private sealed record FakeEntry(string Text, string? Verb = null, bool Enabled = true, bool Separator = false, IReadOnlyList<FakeEntry>? Children = null)
+    {
+        public IReadOnlyList<FakeEntry> ChildList => Children ?? [];
+    }
+
+    public static IEnumerable<(string, string, Action)> All()
+    {
+        yield return ("nax_copy_handoff_serializes_and_completes_two_way_named_pipe_handshake",
+            "Nax-Copy handoff sends a valid NXC1 frame with ConfirmsAnswerFlag over a named pipe, reads the accept byte, sends the final confirmation byte, and returns false when no server listens.", () =>
+        {
+            string pipeName = "NaxExplorerTestCopy-" + Guid.NewGuid().ToString("N");
+            bool noServer = NaxCopyHandoff.TrySendAsync(pipeName, NaxCopyMode.Copy, @"C:\Dest", [@"C:\Src\a.txt"], TimeSpan.FromMilliseconds(150)).GetAwaiter().GetResult();
+            Check.That(!noServer, "expected false when no server listens");
+
+            uint receivedMagic = 0;
+            uint receivedMode = 0;
+            string receivedDest = "";
+            var receivedSources = new List<string>();
+            byte receivedConfirm = 0;
+
+            using var server = new NamedPipeServerStream(pipeName, PipeDirection.InOut, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            Task serverTask = Task.Run(async () =>
+            {
+                await server.WaitForConnectionAsync();
+                byte[] lenBuf = new byte[4];
+                await server.ReadExactlyAsync(lenBuf);
+                uint len = BinaryPrimitives.ReadUInt32LittleEndian(lenBuf);
+                byte[] body = new byte[len];
+                await server.ReadExactlyAsync(body);
+
+                int offset = 0;
+                uint ReadU32() { uint v = BinaryPrimitives.ReadUInt32LittleEndian(body.AsSpan(offset, 4)); offset += 4; return v; }
+                string ReadStr() { int chars = (int)ReadU32(); string s = Encoding.Unicode.GetString(body, offset, chars * 2); offset += chars * 2; return s; }
+
+                receivedMagic = ReadU32();
+                receivedMode = ReadU32();
+                receivedDest = ReadStr();
+                uint count = ReadU32();
+                for (uint i = 0; i < count; i++) receivedSources.Add(ReadStr());
+
+                await server.WriteAsync(new byte[] { 1 });
+                await server.FlushAsync();
+
+                byte[] confirm = new byte[1];
+                await server.ReadExactlyAsync(confirm);
+                receivedConfirm = confirm[0];
+            });
+
+            bool sent = NaxCopyHandoff.TrySendAsync(pipeName, NaxCopyMode.Move, @"C:\Dest", [@"C:\Src\a.txt", @"C:\Src\b.txt"], TimeSpan.FromSeconds(3)).GetAwaiter().GetResult();
+            serverTask.GetAwaiter().GetResult();
+
+            Check.That(sent, "expected handoff to succeed");
+            Check.Equal(NaxCopyHandoff.MagicTransfer, receivedMagic);
+            Check.Equal((uint)NaxCopyMode.Move | NaxCopyHandoff.ConfirmsAnswerFlag, receivedMode);
+            Check.Equal(@"C:\Dest", receivedDest);
+            Check.Equal(2, receivedSources.Count);
+            Check.Equal(@"C:\Src\a.txt", receivedSources[0]);
+            Check.Equal(@"C:\Src\b.txt", receivedSources[1]);
+            Check.Equal((byte)1, receivedConfirm);
+        });
+
+        yield return ("nax_copy_handoff_guards_block_shell_places_archives_same_folder_copy_and_into_self",
+            "Nax-Copy handoff eligibility blocks shell places, archive paths, copy/move into self, same-folder duplicate copies, and cloud roots.", () =>
+        {
+            Check.That(NaxCopyHandoff.CanHandOffTransfer([@"C:\A\file.txt"], @"C:\B", move: false), "cross-folder copy should be eligible");
+            Check.That(NaxCopyHandoff.CanHandOffTransfer([@"C:\A\file.txt"], @"C:\B", move: true), "cross-folder move should be eligible");
+            Check.That(!NaxCopyHandoff.CanHandOffTransfer([@"C:\A\file.txt"], @"C:\A", move: false), "same-folder copy must stay in Nax-Explorer");
+            Check.That(!NaxCopyHandoff.CanHandOffTransfer([@"C:\A\file.txt"], @"C:\A", move: true), "same-folder move no-op must not hand off");
+            Check.That(!NaxCopyHandoff.CanHandOffTransfer([@"C:\A"], @"C:\A\Sub", move: false), "copy into self must be blocked");
+            Check.That(!NaxCopyHandoff.CanHandOffTransfer([@"C:\A"], @"C:\A\Sub", move: true), "move into self must be blocked");
+            Check.That(!NaxCopyHandoff.CanHandOffTransfer([@"shell:C:\A\arch.zip\file.txt"], @"C:\B", move: false), "shell place source must be blocked");
+            Check.That(!NaxCopyHandoff.CanHandOffTransfer([@"C:\A\file.txt"], PathTools.ThisPc, move: false), "This PC target must be blocked");
+            Check.That(NaxCopyHandoff.CanHandOffPermanentDelete([@"C:\Temp\a.txt"], _ => false), "local permanent delete should be eligible");
+            Check.That(!NaxCopyHandoff.CanHandOffPermanentDelete([@"C:\Cloud"], p => p == @"C:\Cloud"), "cloud root must be blocked");
+            Check.That(!NaxCopyHandoff.CanHandOffPermanentDelete([@"shell:C:\A\arch.zip\file.txt"], _ => false), "shell place delete must be blocked");
+        });
+
+        yield return ("archive_engine_resolves_preferences_and_falls_back_cleanly_when_tool_missing",
+            "ArchiveEngine prefers WinRAR then 7-Zip then Windows in auto mode, respects explicit choices, and falls back to Windows when a chosen external tool is missing.", () =>
+        {
+            var both = new ArchiveEngineAvailability(@"C:\7z.exe", @"C:\WinRAR.exe");
+            var only7z = new ArchiveEngineAvailability(@"C:\7z.exe", null);
+            var none = new ArchiveEngineAvailability(null, null);
+
+            Check.Equal(ArchiveEngineKind.WinRar, ArchiveEngine.ResolveActive(new AppSettings { ArchiveEngine = "" }, both));
+            Check.Equal(ArchiveEngineKind.SevenZip, ArchiveEngine.ResolveActive(new AppSettings { ArchiveEngine = "" }, only7z));
+            Check.Equal(ArchiveEngineKind.Windows, ArchiveEngine.ResolveActive(new AppSettings { ArchiveEngine = "" }, none));
+            Check.Equal(ArchiveEngineKind.SevenZip, ArchiveEngine.ResolveActive(new AppSettings { ArchiveEngine = "7zip" }, both));
+            Check.Equal(ArchiveEngineKind.Windows, ArchiveEngine.ResolveActive(new AppSettings { ArchiveEngine = "winrar" }, only7z));
+            Check.Equal(ArchiveEngineKind.Windows, ArchiveEngine.ResolveActive(new AppSettings { ArchiveEngine = "windows" }, both));
+        });
+
+        yield return ("archive_engine_builtin_zip_compress_and_extract_never_overwrite_existing_files",
+            "Built-in ZIP compression picks unique names without overwriting existing archives, and extraction blocks Zip Slip traversal and preserves existing files.", () =>
+        {
+            string dir = Fixtures.TempFolder("archive-zip");
+            string src = Path.Combine(dir, "note.txt");
+            File.WriteAllText(src, "original content");
+
+            var first = ArchiveEngine.CompressAsync([src], dir, "note", ".zip", ArchiveEngineKind.Windows, new(null, null)).GetAwaiter().GetResult();
+            Check.That(first.Succeeded, first.ErrorMessage ?? "first compress failed");
+            Check.That(File.Exists(first.OutputPath!), "first archive missing");
+
+            var second = ArchiveEngine.CompressAsync([src], dir, "note", ".zip", ArchiveEngineKind.Windows, new(null, null)).GetAwaiter().GetResult();
+            Check.That(second.Succeeded, second.ErrorMessage ?? "second compress failed");
+            Check.That(!string.Equals(first.OutputPath, second.OutputPath, StringComparison.OrdinalIgnoreCase), "second archive must have unique name");
+            Check.That(File.Exists(second.OutputPath!), "second archive missing");
+
+            string slipZip = Path.Combine(dir, "slip.zip");
+            using (ZipArchive z = ZipFile.Open(slipZip, ZipArchiveMode.Create))
+            {
+                ZipArchiveEntry bad = z.CreateEntry("../escaped.txt");
+                using (var w = new StreamWriter(bad.Open())) w.Write("bad");
+                ZipArchiveEntry good = z.CreateEntry("inside.txt");
+                using (var w = new StreamWriter(good.Open())) w.Write("good");
+                ZipArchiveEntry noExt = z.CreateEntry("README");
+                using (var w = new StreamWriter(noExt.Open())) w.Write("readme2");
+                ZipArchiveEntry dirCollision = z.CreateEntry("foldername");
+                using (var w = new StreamWriter(dirCollision.Open())) w.Write("file colliding with dir");
+            }
+            string extractDir = Path.Combine(dir, "out");
+            Directory.CreateDirectory(extractDir);
+            File.WriteAllText(Path.Combine(extractDir, "inside.txt"), "keep me");
+            File.WriteAllText(Path.Combine(extractDir, "README"), "keep readme");
+            Directory.CreateDirectory(Path.Combine(extractDir, "foldername"));
+
+            var extracted = ArchiveEngine.ExtractAsync(slipZip, extractDir, ArchiveEngineKind.Windows, new(null, null)).GetAwaiter().GetResult();
+            Check.That(extracted.Succeeded, extracted.ErrorMessage ?? "extract failed");
+            Check.That(!File.Exists(Path.Combine(dir, "escaped.txt")), "Zip Slip entry must not escape destination");
+            Check.Equal("keep me", File.ReadAllText(Path.Combine(extractDir, "inside.txt")));
+            Check.That(File.Exists(Path.Combine(extractDir, "inside (2).txt")), "colliding file should extract with unique name");
+            Check.Equal("keep readme", File.ReadAllText(Path.Combine(extractDir, "README")));
+            Check.That(File.Exists(Path.Combine(extractDir, "README (2)")), "extensionless colliding file must not get trailing dot");
+            Check.That(File.Exists(Path.Combine(extractDir, "foldername (2)")), "file colliding with existing directory should extract with unique name");
+        });
+
+        yield return ("archive_engine_winrar_local_roundtrip_when_installed",
+            "When WinRAR is installed on this PC, ArchiveEngine creates a real .rar archive and extracts it back with matching contents.", () =>
+        {
+            ArchiveEngineAvailability detected = ArchiveEngine.Detect();
+            if (!detected.HasWinRar) throw new SkipException("WinRAR is not installed on this machine.");
+
+            string dir = Fixtures.TempFolder("archive-winrar");
+            string src = Path.Combine(dir, "payload.txt");
+            File.WriteAllText(src, "winrar roundtrip ok");
+
+            var compressed = ArchiveEngine.CompressAsync([src], dir, "payload", ".rar", ArchiveEngineKind.WinRar, detected).GetAwaiter().GetResult();
+            Check.That(compressed.Succeeded, compressed.ErrorMessage ?? "compress failed");
+            Check.That(File.Exists(compressed.OutputPath!), "rar output missing");
+
+            string outDir = Path.Combine(dir, "unpacked");
+            var extracted = ArchiveEngine.ExtractAsync(compressed.OutputPath!, outDir, ArchiveEngineKind.WinRar, detected).GetAwaiter().GetResult();
+            Check.That(extracted.Succeeded, extracted.ErrorMessage ?? "extract failed");
+            Check.Equal("winrar roundtrip ok", File.ReadAllText(Path.Combine(outDir, "payload.txt")));
+
+            // Verify WinRAR .zip creation uses -afzip so standard System.IO.Compression.ZipFile can read it.
+            var zipped = ArchiveEngine.CompressAsync([src], dir, "payload", ".zip", ArchiveEngineKind.WinRar, detected).GetAwaiter().GetResult();
+            Check.That(zipped.Succeeded, zipped.ErrorMessage ?? "winrar zip failed");
+            using (ZipArchive opened = ZipFile.OpenRead(zipped.OutputPath!))
+                Check.That(opened.Entries.Any(e => string.Equals(e.Name, "payload.txt", StringComparison.OrdinalIgnoreCase)), "WinRAR .zip must be a valid ZIP archive");
+        });
+
+        yield return ("context_menu_filter_hides_winrar_and_seven_zip_duplicates_while_keeping_google_drive",
+            "When hideArchiveExtensions is enabled, cascaded and flat WinRAR and 7-Zip shell menu entries are suppressed without touching Google Drive or leaving stray separators.", () =>
+        {
+            var raw = new List<FakeEntry>
+            {
+                new("WinRAR", Children: [new("Zum Archiv hinzufügen...")]),
+                new("7-Zip", Children: [new("Extract Here")]),
+                new("Hier entpacken"),
+                new("Add to \"sample.rar\""),
+                new("", Separator: true),
+                new("Mit Google Drive öffnen"),
+                new("In Google Drive freigeben"),
+                new("", Separator: true),
+                new("Extract All...", "extractall"),
+            };
+
+            var (_, remaining) = ContextMenuFilter.FilterAndExtractOpenWith(
+                raw,
+                e => e.Separator,
+                e => e.Verb,
+                e => e.Text,
+                e => e.Enabled,
+                e => e.ChildList,
+                (e, children) => e with { Children = children },
+                promoteOpenWith: false,
+                hideWindowsStartPin: false,
+                hideWindowsExtract: true,
+                hideArchiveExtensions: true);
+
+            Check.Equal(2, remaining.Count);
+            Check.Equal("Mit Google Drive öffnen", remaining[0].Text);
+            Check.Equal("In Google Drive freigeben", remaining[1].Text);
+        });
+    }
+}

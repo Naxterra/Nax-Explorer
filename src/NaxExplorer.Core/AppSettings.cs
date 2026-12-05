@@ -87,6 +87,21 @@ public sealed class AppSettings
 
     public bool OpenImagesInViewer { get; set; } = true;
 
+    /// <summary>Hands off local copies, moves and permanent deletes to Nax-Copy when it is installed.</summary>
+    public bool UseNaxCopy { get; set; } = true;
+
+    /// <summary>Selected archive engine: "" (auto), "windows", "7zip", or "winrar".</summary>
+    public string ArchiveEngine { get; set; } = "";
+
+    /// <summary>True once the user has chosen or dismissed the one-time archive engine setup prompt.</summary>
+    public bool ArchiveEngineChosen { get; set; }
+
+    /// <summary>Optional custom path to 7z.exe when installed in a non-standard location.</summary>
+    public string SevenZipPath { get; set; } = "";
+
+    /// <summary>Optional custom path to WinRAR.exe when installed in a non-standard location.</summary>
+    public string WinRarPath { get; set; } = "";
+
     public double SidebarWidth { get; set; } = 240;
 
     public double PreviewWidth { get; set; } = 340;

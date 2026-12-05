@@ -66,6 +66,39 @@ internal sealed partial class SettingsDialog : ContentDialog
         }));
         general.Children.Add(syncTree);
         general.Children.Add(Switch("OpenPicturesInViewer", settings.OpenImagesInViewer, on => settings.OpenImagesInViewer = on));
+        general.Children.Add(Switch("UseNaxCopy", settings.UseNaxCopy, on => settings.UseNaxCopy = on));
+        bool naxCopyInstalled = NaxCopyHandoff.FindExecutable() is not null;
+        general.Children.Add(new TextBlock
+        {
+            Text = Loc.T(naxCopyInstalled ? "UseNaxCopyDetected" : "UseNaxCopyNotInstalled"),
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12,
+            Style = (Style)Application.Current.Resources["TertiaryTextStyle"],
+            Margin = new Thickness(0, -6, 0, 0),
+        });
+        ArchiveEngineAvailability archives = ArchiveEngine.Detect(settings.SevenZipPath, settings.WinRarPath);
+        ArchiveEngineKind activeArchive = ArchiveEngine.ResolveActive(settings, archives);
+        general.Children.Add(Choice("ArchiveEngine", ["ArchiveEngineWindows", "ArchiveEngineSevenZip", "ArchiveEngineWinRar"], (int)activeArchive,
+            index =>
+            {
+                settings.ArchiveEngine = ArchiveEngine.ToSettingValue((ArchiveEngineKind)index);
+                settings.ArchiveEngineChosen = true;
+            }));
+        string archiveNote = archives.HasWinRar && archives.HasSevenZip
+            ? Loc.T("ArchiveDetectedBoth")
+            : archives.HasWinRar
+                ? Loc.T("ArchiveDetectedWinRar")
+                : archives.HasSevenZip
+                    ? Loc.T("ArchiveDetectedSevenZip")
+                    : Loc.T("ArchiveDetectedNone");
+        general.Children.Add(new TextBlock
+        {
+            Text = archiveNote,
+            TextWrapping = TextWrapping.Wrap,
+            FontSize = 12,
+            Style = (Style)Application.Current.Resources["TertiaryTextStyle"],
+            Margin = new Thickness(0, -6, 0, 0),
+        });
         ToggleSwitch replace = null!;
         bool reverting = false;
         replace = Switch("ReplaceExplorer", settings.ReplaceExplorer, on =>

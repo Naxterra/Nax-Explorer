@@ -18,6 +18,7 @@ internal static class ShellMenuMerge
     public const string NewTag = "new";
     public const string OpenWithTag = "openwith";
     public const string ExtractTag = "extract";
+    public const string ArchiveTag = "archive";
 
     public static async void Show(
         MenuFlyout menu,
@@ -126,7 +127,8 @@ internal static class ShellMenuMerge
             (e, children) => e with { Children = children },
             promoteOpenWith: hasOpenWithSlot,
             hideWindowsStartPin: menu.Items.Any(item => item.Tag as string == StartMenuPinMenu.MenuTag),
-            hideWindowsExtract: menu.Items.Any(item => item.Tag as string == ExtractTag));
+            hideWindowsExtract: menu.Items.Any(item => item.Tag as string is ExtractTag or ArchiveTag),
+            hideArchiveExtensions: menu.Items.Any(item => item.Tag as string is ExtractTag or ArchiveTag));
         if (promotedOpenWith is not null && hasOpenWithSlot)
         {
             MenuFlyoutItemBase openWithItem = ConvertOne(promotedOpenWith, session, owner, fallbackGlyph: "\uE7AC");

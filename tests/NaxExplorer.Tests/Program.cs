@@ -22,6 +22,7 @@ var suites = new (string File, IEnumerable<(string Name, string Scenario, Action
     ("ShellTests.cs", ShellTests.All()),
     ("ContextMenuTests.cs", ContextMenuTests.All()),
     ("StartMenuPinTests.cs", StartMenuPinTests.All()),
+    ("IntegrationAndArchiveTests.cs", IntegrationAndArchiveTests.All()),
     ("ModelTests.cs", ModelTests.All()),
 };
 

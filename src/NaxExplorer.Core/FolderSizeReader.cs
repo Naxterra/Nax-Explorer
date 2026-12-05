@@ -12,34 +12,41 @@ public static class FolderSizeReader
     {
         token.ThrowIfCancellationRequested();
         if (FolderStats.IsNetworkPath(path)) return null;
+        try
+        {
+            FileAttributes rootAttributes = File.GetAttributes(path);
+            if (!FolderStats.Enters(path, rootAttributes)) return null;
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            return null;
+        }
+
         var pending = new Stack<string>();
         pending.Push(path);
         long bytes = 0;
         bool partial = false;
-        bool root = true;
+        bool atRoot = true;
         var options = new EnumerationOptions { AttributesToSkip = 0, IgnoreInaccessible = false, RecurseSubdirectories = false };
         while (pending.TryPop(out string? folder))
         {
             token.ThrowIfCancellationRequested();
-            bool atRoot = root;
-            root = false;
+            bool isRoot = atRoot;
+            atRoot = false;
             try
             {
-                FileAttributes attributes = File.GetAttributes(folder);
-                if (!FolderStats.Enters(folder, attributes))
-                {
-                    if (atRoot) return null;
-                    partial = true;
-                    continue;
-                }
-                var entries = new FileSystemEnumerable<(string Path, bool Directory, long Size, FileAttributes Attributes)>(folder,
-                    (ref FileSystemEntry entry) => (entry.ToFullPath(), entry.IsDirectory, entry.IsDirectory ? 0 : entry.Length, entry.Attributes), options);
+                // Only allocate full path strings for subdirectories; files only contribute their byte length.
+                var entries = new FileSystemEnumerable<(string? Path, bool Directory, long Size, FileAttributes Attributes)>(folder,
+                    (ref FileSystemEntry entry) => entry.IsDirectory
+                        ? (entry.ToFullPath(), true, 0L, entry.Attributes)
+                        : (null, false, entry.Length, entry.Attributes),
+                    options);
                 foreach (var entry in entries)
                 {
                     token.ThrowIfCancellationRequested();
                     if (entry.Directory)
                     {
-                        if (FolderStats.Enters(entry.Path, entry.Attributes)) pending.Push(entry.Path);
+                        if (entry.Path is not null && FolderStats.Enters(entry.Path, entry.Attributes)) pending.Push(entry.Path);
                         else partial = true;
                     }
                     else bytes = checked(bytes + entry.Size);
@@ -47,7 +54,7 @@ public static class FolderSizeReader
             }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
             {
-                if (atRoot) return null;
+                if (isRoot) return null;
                 partial = true;
             }
         }

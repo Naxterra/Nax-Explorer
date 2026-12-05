@@ -113,7 +113,11 @@ public sealed partial class MainWindow : Window
             return ShellContextMenu.TryHandleMessage(message, wParam, lParam, out IntPtr result) ? result : Native.DefSubclassProc(hwnd, message, wParam, lParam);
         };
         Native.SetWindowSubclass(Hwnd, _subclass, 1, 0);
-        Root.Loaded += (_, _) => ObserveRasterizationScale();
+        Root.Loaded += (_, _) =>
+        {
+            ObserveRasterizationScale();
+            _ = PromptArchiveEngineIfNeededAsync();
+        };
         ApplyTheme();
         Root.ActualThemeChanged += (_, _) =>
         {
@@ -1288,7 +1292,7 @@ public sealed partial class MainWindow : Window
                     e.AcceptedOperation = DataPackageOperation.None;
                     return;
                 }
-                bool completed = await TransferAsync(paths, node.Location, move);
+                bool completed = await TransferAsync(paths, node.Location, move, allowExternalHandoff: false);
                 e.AcceptedOperation = completed ? DataPackageOperation.Move : DataPackageOperation.None;
                 return;
             }
@@ -1475,7 +1479,7 @@ public sealed partial class MainWindow : Window
                     e.AcceptedOperation = DataPackageOperation.None;
                     return;
                 }
-                bool completed = await TransferAsync(paths, entry.Location, move);
+                bool completed = await TransferAsync(paths, entry.Location, move, allowExternalHandoff: false);
                 e.AcceptedOperation = completed ? DataPackageOperation.Move : DataPackageOperation.None;
                 return;
             }
@@ -1632,7 +1636,7 @@ public sealed partial class MainWindow : Window
     /// Copies or moves with the app's own windows: it asks about conflicts first, then runs the copy engine silently
     /// with a progress card in the corner. Returns false when the user cancelled before anything started.
     /// </summary>
-    internal async Task<bool> TransferAsync(IReadOnlyList<string> paths, string target, bool move)
+    internal async Task<bool> TransferAsync(IReadOnlyList<string> paths, string target, bool move, bool allowExternalHandoff = true)
     {
         if (paths.Count == 0) return false;
         if (move && paths.Any(CompressedFolders.IsStagedLocation))
@@ -1655,6 +1659,14 @@ public sealed partial class MainWindow : Window
         bool completed;
         try
         {
+            if (allowExternalHandoff && Settings.UseNaxCopy && NaxCopyHandoff.CanHandOffTransfer(paths, target, move))
+            {
+                if (await NaxCopyHandoff.TryHandOffAsync(move ? NaxCopyMode.Move : NaxCopyMode.Copy, target, paths))
+                {
+                    startedOperation = true;
+                    return true;
+                }
+            }
             TransferConflicts conflicts;
             try { conflicts = await Task.Run(() => TransferPlan.FindConflicts(paths, target)); }
             catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or ArgumentException)
@@ -1774,6 +1786,16 @@ public sealed partial class MainWindow : Window
                 bool mixed = plan.RecyclePaths.Count > 0;
                 if (await AskSafelyAsync(async () => (bool?)await FileOperationDialogs.ConfirmPermanentDeleteAsync(Root.XamlRoot, Root.RequestedTheme, plan.PermanentPaths, reason, mixed)) != true)
                     return false;
+            }
+            if (Settings.UseNaxCopy
+                && plan.RecyclePaths.Count == 0
+                && NaxCopyHandoff.CanHandOffPermanentDelete(plan.PermanentPaths, CloudRoots.Contains))
+            {
+                if (await NaxCopyHandoff.TryHandOffAsync(NaxCopyMode.PermanentDelete, "", plan.PermanentPaths))
+                {
+                    startedOperation = true;
+                    return true;
+                }
             }
             string title = Loc.F(plan.RecyclePaths.Count == 0 ? "DeletingForGoodTitle" : "DeletingTitle", what);
             startedOperation = true;
@@ -2012,6 +2034,51 @@ public sealed partial class MainWindow : Window
     }
 
     // ---------------------------------------------------------------- settings
+
+    private bool _archivePromptShown;
+
+    private async Task PromptArchiveEngineIfNeededAsync()
+    {
+        if (_archivePromptShown || Settings.ArchiveEngineChosen || _closed) return;
+        _archivePromptShown = true;
+        ArchiveEngineAvailability detected = ArchiveEngine.Detect(Settings.SevenZipPath, Settings.WinRarPath);
+        ArchiveEngineKind suggested = ArchiveEngine.ResolveActive(Settings, detected);
+        ArchiveEngineKind chosen = suggested;
+
+        var panel = new StackPanel { Spacing = 10 };
+        panel.Children.Add(new TextBlock
+        {
+            Text = Loc.T("ArchiveSetupPrompt"),
+            TextWrapping = TextWrapping.Wrap,
+        });
+        var radios = new RadioButtons();
+        radios.Items.Add(Loc.T("ArchiveEngineWindows"));
+        radios.Items.Add(detected.HasSevenZip ? Loc.T("ArchiveEngineSevenZipDetected") : Loc.T("ArchiveEngineSevenZipMissing"));
+        radios.Items.Add(detected.HasWinRar ? Loc.T("ArchiveEngineWinRarDetected") : Loc.T("ArchiveEngineWinRarMissing"));
+        radios.SelectedIndex = (int)suggested;
+        radios.SelectionChanged += (_, _) =>
+        {
+            if (radios.SelectedIndex >= 0) chosen = (ArchiveEngineKind)radios.SelectedIndex;
+        };
+        panel.Children.Add(radios);
+
+        var dialog = new ContentDialog
+        {
+            Title = Loc.T("ArchiveSetupTitle"),
+            Content = panel,
+            PrimaryButtonText = Loc.T("Ok"),
+            CloseButtonText = Loc.T("Cancel"),
+            DefaultButton = ContentDialogButton.Primary,
+            XamlRoot = Root.XamlRoot,
+            RequestedTheme = Root.RequestedTheme,
+        };
+        ContentDialogResult? result = await AskSafelyAsync(async () => (ContentDialogResult?)await dialog.ShowAsync());
+        if (_closed || result is null) return;
+        if (result == ContentDialogResult.Primary)
+            Settings.ArchiveEngine = ArchiveEngine.ToSettingValue(chosen);
+        Settings.ArchiveEngineChosen = true;
+        Settings.Save();
+    }
 
     private async void OpenSettings(bool aiSection)
     {
