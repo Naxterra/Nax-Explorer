@@ -1892,7 +1892,11 @@ public sealed partial class FilePane : UserControl
             OpenItem(selected[0]);
             return;
         }
-        foreach (FileItem item in selected.Where(i => !i.Entry.IsContainer).Take(15)) ShellActions.Open(item.Entry.FullPath, _owner.Hwnd);
+        foreach (FileItem item in selected.Where(i => !i.Entry.IsContainer).Take(15))
+        {
+            if (PathTools.IsArchivePlace(item.Entry.FullPath)) OpenItem(item);
+            else ShellActions.Open(item.Entry.FullPath, _owner.Hwnd);
+        }
     }
 
     internal async void OpenItem(FileItem item)

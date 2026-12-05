@@ -491,9 +491,7 @@ public sealed partial class PreviewPanel : UserControl
 
     private void Open_Click(object sender, RoutedEventArgs e)
     {
-        if (_item is null) return;
-        if (_item.Entry.IsContainer) _owner.ActivePane.OpenItem(_item);
-        else ShellActions.Open(_item.Entry.FullPath, _owner.Hwnd);
+        if (_item is not null) _owner.ActivePane.OpenItem(_item);
     }
 
     private void View_Click(object sender, RoutedEventArgs e)
