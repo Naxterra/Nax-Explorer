@@ -348,6 +348,42 @@ internal static class ShellTests
             });
         });
 
+        yield return ("native_same_folder_copy_duplicates_file_without_replacing_original", "Copying a file into its own folder creates a uniquely named duplicate while leaving the original file, its content, and its timestamp untouched; overlapping same-folder copy read leases still block delete or move on the source and folder.", () =>
+        {
+            string root = Fixtures.TempFolder("native-same-folder-copy");
+            string source = Fixtures.Write(root, "report.txt", "original payload");
+            DateTime stamp = File.GetLastWriteTimeUtc(source);
+
+            Check.Equal(TransferProblem.None, TransferCheck.Check([source], root, move: false), "same-folder copy was blocked");
+            Check.Equal(TransferProblem.AlreadyThere, TransferCheck.Check([source], root, move: true), "same-folder move was not rejected");
+            Check.That(!TransferPlan.FindConflicts([source], root).Any, "same-folder copy reported a conflict");
+
+            var progress1 = new OperationProgress();
+            ShellActions.TransferAsync(TransferPlan.Plan([source], root, move: false, choice: null), move: false, IntPtr.Zero, progress1).GetAwaiter().GetResult();
+            Check.Equal(0, progress1.Failures.Count, "first same-folder copy failed");
+
+            var progress2 = new OperationProgress();
+            ShellActions.TransferAsync(TransferPlan.Plan([source], root, move: false, choice: null), move: false, IntPtr.Zero, progress2).GetAwaiter().GetResult();
+            Check.Equal(0, progress2.Failures.Count, "second same-folder copy failed");
+
+            string[] files = Directory.GetFiles(root);
+            Check.Equal(3, files.Length, $"expected original plus two copies, found {files.Length}");
+            Check.Equal("original payload", File.ReadAllText(source));
+            Check.Equal(stamp, File.GetLastWriteTimeUtc(source));
+            foreach (string file in files) Check.Equal("original payload", File.ReadAllText(file));
+
+            // Shared read leases for concurrent same-folder copies overlap safely while blocking destructive mutations.
+            var tracker = new ActiveMutationTracker();
+            Check.That(tracker.TryBegin([], out ActiveMutationLease? lease1, [source], targetContainer: root), "first same-folder copy lease failed");
+            Check.That(tracker.TryBegin([], out ActiveMutationLease? lease2, [source], targetContainer: root), "second concurrent same-folder copy lease was blocked");
+            Check.That(!tracker.TryBegin([source], out _), "delete/move on source was allowed during same-folder copy");
+            Check.That(!tracker.TryBegin([root], out _), "delete/move on folder was allowed during same-folder copy");
+            tracker.End(lease1);
+            tracker.End(lease2);
+            Check.That(tracker.TryBegin([source], out ActiveMutationLease? deleteLease), "source remained locked after copy leases ended");
+            tracker.End(deleteLease);
+        });
+
         yield return ("force_delete_error_descriptions_and_access_denied_detection_localize", "Access-denied copy-engine HRESULTs are distinguished from sharing violations, and force-delete block reasons format into readable localized messages.", () =>
         {
             Check.That(OperationProgress.IsAccessDeniedResult(unchecked((int)0x80270021)), "COPYENGINE_E_ACCESS_DENIED_SRC must be flagged as access denied");

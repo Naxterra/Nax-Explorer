@@ -53,6 +53,10 @@ public sealed partial class MainWindow : Window
     private readonly Native.SubclassProc _subclass;
     private readonly DispatcherQueueTimerWrapper _messageTimer;
     private readonly DispatcherQueueTimerWrapper _previewTimer;
+    private readonly DispatcherQueueTimerWrapper _deviceChangeTimer;
+    private uint _lastDriveMask;
+    private int _cloudLoadGeneration;
+    private int _drivesLoadGeneration;
     private FilePane _active;
     private HashSet<string> _cut = new(StringComparer.OrdinalIgnoreCase);
     private WindowPlacement? _normalPlacement;
@@ -84,13 +88,31 @@ public sealed partial class MainWindow : Window
                 _normalPlacement = new WindowPlacement { X = AppWindow.Position.X, Y = AppWindow.Position.Y, Width = AppWindow.Size.Width, Height = AppWindow.Size.Height };
             }
         };
-        // Shell submenus such as "Send to" are filled only when the window passes menu messages to the shell menu.
-        _subclass = (hwnd, message, wParam, lParam, _, _) =>
-            ShellContextMenu.TryHandleMessage(message, wParam, lParam, out IntPtr result) ? result : Native.DefSubclassProc(hwnd, message, wParam, lParam);
-        Native.SetWindowSubclass(Hwnd, _subclass, 1, 0);
-
         _messageTimer = new DispatcherQueueTimerWrapper(DispatcherQueue, TimeSpan.FromSeconds(5), () => Message.IsOpen = false);
         _previewTimer = new DispatcherQueueTimerWrapper(DispatcherQueue, TimeSpan.FromMilliseconds(120), UpdatePreview);
+        _deviceChangeTimer = new DispatcherQueueTimerWrapper(DispatcherQueue, TimeSpan.FromMilliseconds(400), RefreshDrivesAndCloud);
+        _lastDriveMask = Native.GetLogicalDrives();
+
+        // Shell submenus such as "Send to" are filled only when the window passes menu messages to the shell menu.
+        // Device arrival/removal refreshes mounted drives and cloud mounts such as Google Drive when they appear after startup.
+        _subclass = (hwnd, message, wParam, lParam, _, _) =>
+        {
+            if (message == Native.WM_DEVICECHANGE)
+            {
+                nuint eventType = unchecked((nuint)wParam.ToInt64());
+                bool relevant = eventType is Native.DBT_DEVICEARRIVAL or Native.DBT_DEVICEREMOVECOMPLETE
+                    || (eventType == Native.DBT_DEVNODES_CHANGED && Native.GetLogicalDrives() != _lastDriveMask);
+                if (relevant)
+                {
+                    DispatcherQueue.SafeEnqueue(() =>
+                    {
+                        if (!_closed) _deviceChangeTimer.Restart();
+                    });
+                }
+            }
+            return ShellContextMenu.TryHandleMessage(message, wParam, lParam, out IntPtr result) ? result : Native.DefSubclassProc(hwnd, message, wParam, lParam);
+        };
+        Native.SetWindowSubclass(Hwnd, _subclass, 1, 0);
         Root.Loaded += (_, _) => ObserveRasterizationScale();
         ApplyTheme();
         Root.ActualThemeChanged += (_, _) =>
@@ -129,6 +151,7 @@ public sealed partial class MainWindow : Window
             App.Instance.Search.AvailabilityChanged -= availabilityChanged;
             _messageTimer.Stop();
             _previewTimer.Stop();
+            _deviceChangeTimer.Stop();
             if (_observedRoot is not null) _observedRoot.Changed -= XamlRoot_Changed;
             _observedRoot = null;
             Preview.StopBackgroundWork();
@@ -152,6 +175,12 @@ public sealed partial class MainWindow : Window
             IsWindowActive = active;
             _shellWindow.Activated(active);
             if (!active) return;
+            uint currentDrives = Native.GetLogicalDrives();
+            if (currentDrives != _lastDriveMask)
+            {
+                _lastDriveMask = currentDrives;
+                _deviceChangeTimer.Restart();
+            }
             _active.UpdateCutMarks();
             // On its first activation the window gives the focus to its first control; the list takes it back, so
             // typing works right away.
@@ -652,14 +681,37 @@ public sealed partial class MainWindow : Window
     /// Shows the folders of cloud sync apps, such as Nextcloud, OneDrive or Proton Drive, in their own section. Drives
     /// are asked in the background to find Google Drive; the result is shared with the lists for the status marks.
     /// </summary>
+    private void RefreshDrivesAndCloud()
+    {
+        if (_closed) return;
+        _lastDriveMask = Native.GetLogicalDrives();
+        _ = LoadCloudAsync();
+        _ = LoadDrivesAsync();
+        if (PathTools.IsThisPc(LeftPane.Location)) LeftPane.ScheduleRefresh();
+        if (PathTools.IsThisPc(RightPane.Location)) RightPane.ScheduleRefresh();
+    }
+
     private async Task LoadCloudAsync()
     {
-        ShowCloud(CloudRoots.Folders);
-        List<CloudFolder> found = await Task.Run(() => CloudFolders.Find(withDrives: true));
-        CloudRoots.Set(found);
-        ShowCloud(found);
-        LeftPane.RefreshCloudMarks();
-        RightPane.RefreshCloudMarks();
+        int generation = ++_cloudLoadGeneration;
+        _lastDriveMask = Native.GetLogicalDrives();
+        try
+        {
+            if (_lastCloudFolders.Count == 0 && CloudRoots.Folders.Count > 0) ShowCloud(CloudRoots.Folders);
+            List<CloudFolder> found = await Task.Run(() => CloudFolders.Find(withDrives: true));
+            if (_closed || generation != _cloudLoadGeneration) return;
+            CloudRoots.Set(found);
+            if (!found.SequenceEqual(_lastCloudFolders))
+            {
+                ShowCloud(found);
+                LeftPane.RefreshCloudMarks();
+                RightPane.RefreshCloudMarks();
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            CrashLog.Write(ex);
+        }
     }
 
     private void ShowCloud(IReadOnlyList<CloudFolder> folders)
@@ -695,33 +747,42 @@ public sealed partial class MainWindow : Window
 
     private async Task LoadDrivesAsync()
     {
-        List<FileEntry> drives = await Task.Run(DirectoryReader.ReadDrives);
-        if (_closed) return;
-        _lastDrives = drives;
-        DriveList.ItemsSource = drives.Select(d =>
+        int generation = ++_drivesLoadGeneration;
+        _lastDriveMask = Native.GetLogicalDrives();
+        try
         {
-            double used = d.Size > 0 ? 1 - (double)d.FreeBytes / d.Size : 0;
-            string label = d.Label.Length > 0 ? d.Label : Loc.Drive(d.DriveType);
-            return new SidebarEntry
+            List<FileEntry> drives = await Task.Run(DirectoryReader.ReadDrives);
+            if (_closed || generation != _drivesLoadGeneration) return;
+            _lastDrives = drives;
+            DriveList.ItemsSource = drives.Select(d =>
             {
-                Glyph = d.DriveType switch { DriveType.Network => "", DriveType.Removable => "", DriveType.CDRom => "", _ => "" },
-                Label = $"{label} ({d.Name})",
-                Location = d.FullPath,
+                double used = d.Size > 0 ? 1 - (double)d.FreeBytes / d.Size : 0;
+                string label = d.Label.Length > 0 ? d.Label : Loc.Drive(d.DriveType);
+                return new SidebarEntry
+                {
+                    Glyph = d.DriveType switch { DriveType.Network => "", DriveType.Removable => "", DriveType.CDRom => "", _ => "" },
+                    Label = $"{label} ({d.Name})",
+                    Location = d.FullPath,
+                    Brush = new SolidColorBrush(Palette.Of(FileCategory.DiskImage, IsDark)),
+                    Used = used,
+                    UsageBrush = d.Size > 0 ? new SolidColorBrush(Palette.Usage(used)) : null,
+                    Detail = d.Size > 0 ? Loc.F("DriveFree", SizeFormat.Format(d.FreeBytes), SizeFormat.Format(d.Size)) : "",
+                };
+            }).Append(new SidebarEntry
+            {
+                // The computers and shares of the local network, as under "Netzwerk" in Explorer.
+                Glyph = "",
+                Label = Loc.T("Network"),
+                Location = PathTools.ShellPlace(NetworkPlace),
                 Brush = new SolidColorBrush(Palette.Of(FileCategory.DiskImage, IsDark)),
-                Used = used,
-                UsageBrush = d.Size > 0 ? new SolidColorBrush(Palette.Usage(used)) : null,
-                Detail = d.Size > 0 ? Loc.F("DriveFree", SizeFormat.Format(d.FreeBytes), SizeFormat.Format(d.Size)) : "",
-            };
-        }).Append(new SidebarEntry
+                IsShellPlace = true,
+            }).ToList();
+            if (Settings.ShowFolderTree) RebuildFolderTree(reset: false, sync: FolderTree.RootNodes.Count == 0);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            // The computers and shares of the local network, as under "Netzwerk" in Explorer.
-            Glyph = "",
-            Label = Loc.T("Network"),
-            Location = PathTools.ShellPlace(NetworkPlace),
-            Brush = new SolidColorBrush(Palette.Of(FileCategory.DiskImage, IsDark)),
-            IsShellPlace = true,
-        }).ToList();
-        if (Settings.ShowFolderTree) RebuildFolderTree(reset: false, sync: FolderTree.RootNodes.Count == 0);
+            CrashLog.Write(ex);
+        }
     }
 
     // ---------------------------------------------------------------- folder tree
@@ -1199,22 +1260,42 @@ public sealed partial class MainWindow : Window
         DragOperationDeferral deferral = e.GetDeferral();
         bool control = e.Modifiers.HasFlag(DragDropModifiers.Control) || Native.IsPhysicalKeyDown(0x11);
         bool shift = e.Modifiers.HasFlag(DragDropModifiers.Shift) || Native.IsPhysicalKeyDown(0x10);
+        List<string> paths = [];
+        bool move = false;
+        bool deferredStart = false;
         try
         {
             string[]? own = FilePane.InternalDragPaths(e.DataView);
-            List<string> paths = own is not null ? [.. own] : [];
+            paths = own is not null ? [.. own] : [];
             if (paths.Count == 0 && e.DataView.Contains(StandardDataFormats.StorageItems))
             {
                 paths = (await e.DataView.GetStorageItemsAsync()).Select(i => i.Path).Where(p => !string.IsNullOrEmpty(p)).ToList();
             }
-            bool move = DropPolicy.Moves(control, shift, own, node.Location);
-            if (paths.Count == 0 || TransferCheck.Check(paths, node.Location, move) != TransferProblem.None)
+            move = DropPolicy.Moves(control, shift, own, node.Location);
+            bool alreadyIn = move && paths.Count > 0 && paths.All(s => Path.GetDirectoryName(s.TrimEnd('\\')) is { } parent && PathTools.SameLocation(parent, node.Location));
+            bool intoSelf = paths.Any(s => PathTools.IsSameOrInside(node.Location, s));
+            if (paths.Count == 0 || alreadyIn || intoSelf || (move && paths.Any(CompressedFolders.IsStagedLocation)))
             {
                 e.AcceptedOperation = DataPackageOperation.None;
                 return;
             }
-            bool completed = await TransferAsync(paths, node.Location, move);
-            e.AcceptedOperation = completed ? (move ? DataPackageOperation.Move : DataPackageOperation.Copy) : DataPackageOperation.None;
+            if (own is null && move)
+            {
+                // External Move drops must report Move only after the transfer actually succeeds, so an external
+                // drag source can never delete files that were cancelled or failed in Nax Explorer.
+                if (await Task.Run(() => TransferCheck.Check(paths, node.Location, move)) != TransferProblem.None)
+                {
+                    e.AcceptedOperation = DataPackageOperation.None;
+                    return;
+                }
+                bool completed = await TransferAsync(paths, node.Location, move);
+                e.AcceptedOperation = completed ? DataPackageOperation.Move : DataPackageOperation.None;
+                return;
+            }
+            // Internal drags handle their own pane refreshes inside TransferAsync, and external Copy sources never
+            // delete on Copy, so releasing the deferral here avoids locking drag-and-drop during long transfers.
+            e.AcceptedOperation = DataPackageOperation.Copy;
+            deferredStart = true;
         }
         catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidCastException)
         {
@@ -1225,6 +1306,7 @@ public sealed partial class MainWindow : Window
         {
             deferral.Complete();
         }
+        if (deferredStart) _ = RunDroppedTransferAsync(paths, node.Location, move);
     }
 
     /// <summary>The parsing name of Network, the computers and shares of the local network.</summary>
@@ -1344,32 +1426,61 @@ public sealed partial class MainWindow : Window
         DragOperationDeferral deferral = e.GetDeferral();
         bool control = e.Modifiers.HasFlag(DragDropModifiers.Control) || Native.IsPhysicalKeyDown(0x11);
         bool shift = e.Modifiers.HasFlag(DragDropModifiers.Shift) || Native.IsPhysicalKeyDown(0x10);
+        List<string> paths = [];
+        List<string> recycleFiles = [];
+        bool isRecycle = IsRecycleBin(entry);
+        bool move = false;
+        bool deferredStart = false;
         try
         {
             string[]? own = FilePane.InternalDragPaths(e.DataView);
-            List<string> paths = own is not null ? [.. own] : [];
+            paths = own is not null ? [.. own] : [];
             if (paths.Count == 0 && e.DataView.Contains(StandardDataFormats.StorageItems))
             {
                 paths = (await e.DataView.GetStorageItemsAsync()).Select(i => i.Path).Where(p => !string.IsNullOrEmpty(p)).ToList();
             }
-            if (IsRecycleBin(entry))
+            if (isRecycle)
             {
                 // Dropping on the Recycle Bin deletes, as in Explorer; items of shell places are left alone.
-                List<string> files = paths.Where(p => !PathTools.IsShellPlace(p)).ToList();
-                bool deleted = files.Count > 0 && await DeleteAsync(files, permanently: false);
-                e.AcceptedOperation = deleted ? DataPackageOperation.Move : DataPackageOperation.None;
+                recycleFiles = paths.Where(p => !PathTools.IsShellPlace(p)).ToList();
+                if (recycleFiles.Count == 0 || recycleFiles.Any(CompressedFolders.IsStagedLocation))
+                {
+                    e.AcceptedOperation = DataPackageOperation.None;
+                    return;
+                }
+                if (own is null)
+                {
+                    bool deleted = await DeleteAsync(recycleFiles, permanently: false);
+                    e.AcceptedOperation = deleted ? DataPackageOperation.Move : DataPackageOperation.None;
+                    return;
+                }
+                e.AcceptedOperation = DataPackageOperation.Copy;
+                deferredStart = true;
                 return;
             }
             // Decided from the same input as the pointer during the drag: the app's own paths. A drag from another
             // program has none there, so it copies unless Shift was held, exactly as the pointer said.
-            bool move = DropPolicy.Moves(control, shift, own, entry.Location);
-            if (paths.Count == 0 || TransferCheck.Check(paths, entry.Location, move) != TransferProblem.None)
+            move = DropPolicy.Moves(control, shift, own, entry.Location);
+            bool alreadyIn = move && paths.Count > 0 && paths.All(s => Path.GetDirectoryName(s.TrimEnd('\\')) is { } parent && PathTools.SameLocation(parent, entry.Location));
+            bool intoSelf = paths.Any(s => PathTools.IsSameOrInside(entry.Location, s));
+            if (paths.Count == 0 || alreadyIn || intoSelf || (move && paths.Any(CompressedFolders.IsStagedLocation)))
             {
                 e.AcceptedOperation = DataPackageOperation.None;
                 return;
             }
-            bool completed = await TransferAsync(paths, entry.Location, move);
-            e.AcceptedOperation = completed ? (move ? DataPackageOperation.Move : DataPackageOperation.Copy) : DataPackageOperation.None;
+            if (own is null && move)
+            {
+                if (await Task.Run(() => TransferCheck.Check(paths, entry.Location, move)) != TransferProblem.None)
+                {
+                    e.AcceptedOperation = DataPackageOperation.None;
+                    return;
+                }
+                bool completed = await TransferAsync(paths, entry.Location, move);
+                e.AcceptedOperation = completed ? DataPackageOperation.Move : DataPackageOperation.None;
+                return;
+            }
+            e.AcceptedOperation = DataPackageOperation.Copy;
+            deferredStart = true;
         }
         catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidCastException)
         {
@@ -1379,6 +1490,53 @@ public sealed partial class MainWindow : Window
         finally
         {
             deferral.Complete();
+        }
+        if (!deferredStart) return;
+        if (isRecycle) _ = RunDroppedDeleteAsync(recycleFiles);
+        else _ = RunDroppedTransferAsync(paths, entry.Location, move);
+    }
+
+    private async Task RunDroppedTransferAsync(List<string> paths, string target, bool move)
+    {
+        try
+        {
+            if (_closed) return;
+            switch (await Task.Run(() => TransferCheck.Check(paths, target, move)))
+            {
+                case TransferProblem.IntoItself:
+                    if (!_closed) ShowMessage(Loc.T("IntoItself"), InfoBarSeverity.Warning);
+                    return;
+                case TransferProblem.AlreadyThere:
+                case TransferProblem.Nothing:
+                    return;
+            }
+            if (!_closed) await TransferAsync(paths, target, move);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or System.Runtime.InteropServices.COMException or InvalidCastException)
+        {
+            if (!_closed) ShowMessage(ex.Message, InfoBarSeverity.Error);
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write(ex);
+            if (!_closed) ShowMessage(ex.Message, InfoBarSeverity.Error);
+        }
+    }
+
+    private async Task RunDroppedDeleteAsync(List<string> files)
+    {
+        try
+        {
+            if (!_closed) await DeleteAsync(files, permanently: false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or System.Runtime.InteropServices.COMException or InvalidCastException)
+        {
+            if (!_closed) ShowMessage(ex.Message, InfoBarSeverity.Error);
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write(ex);
+            if (!_closed) ShowMessage(ex.Message, InfoBarSeverity.Error);
         }
     }
 
@@ -1483,7 +1641,10 @@ public sealed partial class MainWindow : Window
             return false;
         }
         string[] destinationItems = DestinationItemPaths(paths, target);
-        IReadOnlyList<string> writePaths = move ? [.. paths, .. destinationItems] : destinationItems;
+        // Copying an item into its own folder always creates a new unique copy name and never overwrites the source.
+        // Keep same-folder copy sources on a shared read lease only so repeated Ctrl-drags can overlap safely.
+        string[] writeDestinationItems = move ? destinationItems : DestinationWritePaths(paths, target);
+        IReadOnlyList<string> writePaths = move ? [.. paths, .. writeDestinationItems] : writeDestinationItems;
         IReadOnlyList<string>? readPaths = move ? null : paths;
         if (!TryBeginActiveMutation(writePaths, out ActiveMutationLease? lease, readPaths, targetContainer: target))
         {
@@ -1557,6 +1718,22 @@ public sealed partial class MainWindow : Window
         var result = new List<string>(sources.Count);
         foreach (string source in sources)
         {
+            string name = Path.GetFileName(source.TrimEnd('\\', '/'));
+            if (string.IsNullOrEmpty(name)) continue;
+            result.Add(PathTools.IsShellPlace(target) ? $"{trimmedTarget}\\{name}" : Path.Combine(target, name));
+        }
+        return [.. result];
+    }
+
+    private static string[] DestinationWritePaths(IReadOnlyList<string> sources, string target)
+    {
+        if (string.IsNullOrWhiteSpace(target)) return [];
+        string trimmedTarget = target.TrimEnd('\\', '/');
+        var result = new List<string>(sources.Count);
+        foreach (string source in sources)
+        {
+            if (Path.GetDirectoryName(source.TrimEnd('\\', '/')) is { } parent && PathTools.SameLocation(parent, target))
+                continue;
             string name = Path.GetFileName(source.TrimEnd('\\', '/'));
             if (string.IsNullOrEmpty(name)) continue;
             result.Add(PathTools.IsShellPlace(target) ? $"{trimmedTarget}\\{name}" : Path.Combine(target, name));
@@ -2043,6 +2220,11 @@ public sealed partial class MainWindow : Window
                 _active.FocusSearch();
                 break;
             case VirtualKey.F5:
+                if (PathTools.IsThisPc(_active.Location))
+                {
+                    _ = LoadCloudAsync();
+                    _ = LoadDrivesAsync();
+                }
                 await _active.ReloadAsync();
                 break;
             case VirtualKey.C when ctrl && shift && !inText:

@@ -622,6 +622,14 @@ internal static partial class Native
     [DllImport("user32.dll", CharSet = CharSet.Unicode)]
     public static extern uint RegisterClipboardFormat(string name);
 
+    public const uint WM_DEVICECHANGE = 0x0219;
+    public const nuint DBT_DEVNODES_CHANGED = 0x0007;
+    public const nuint DBT_DEVICEARRIVAL = 0x8000;
+    public const nuint DBT_DEVICEREMOVECOMPLETE = 0x8004;
+
+    [DllImport("kernel32.dll")]
+    public static extern uint GetLogicalDrives();
+
     [DllImport("kernel32.dll")]
     public static extern IntPtr GlobalAlloc(uint flags, UIntPtr bytes);
 

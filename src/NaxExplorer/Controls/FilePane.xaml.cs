@@ -2662,59 +2662,32 @@ public sealed partial class FilePane : UserControl
         _itemPressedRow = null;
     }
 
-    private async void Item_DragStarting(UIElement sender, DragStartingEventArgs e)
+    private void Item_DragStarting(UIElement sender, DragStartingEventArgs e)
     {
         string[] paths = e.Data.Properties.TryGetValue(InternalDragFormat, out object? value) && value is string[] own
             ? own : _nativeDragPaths ?? SelectedPaths.ToArray();
-        // RequestedOperation describes the data package. The native drag has a
-        // separate allowed-operation mask, which must permit both choices before
-        // the drag starts so Ctrl/Shift can change the action while it is running.
+        if (paths.Length == 0 || paths.Any(path => PathTools.IsShellPlace(path) && !CompressedFolders.IsEntry(path)))
+        {
+            e.Cancel = true;
+            FinishItemDrag(moved: false);
+            return;
+        }
+        // RequestedOperation describes the data package. The native drag has a separate allowed-operation mask,
+        // which must permit both choices before the drag starts so Ctrl/Shift can change the action while it is running.
         // Staged nested ZIP copies are read-only snapshots and allow copy only.
         DataPackageOperation allowed = paths.Any(CompressedFolders.IsStagedLocation)
             ? DataPackageOperation.Copy
             : DataPackageOperation.Copy | DataPackageOperation.Move;
         e.AllowedOperations = allowed;
         e.Data.RequestedOperation = allowed;
-        var deferral = e.GetDeferral();
-        long started = InteractionTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
-        try
-        {
-            if (paths.Length == 0 || paths.Any(path => PathTools.IsShellPlace(path) && !CompressedFolders.IsEntry(path)))
-            {
-                e.Cancel = true;
-                return;
-            }
-            // The app's own panes and sidebar only need the paths. Other programs need storage items, which are ready
-            // when the drag starts if they resolve within a second; for very many items or a slow share they are
-            // supplied when the drop target asks, so the drag never waits for all of them.
-            e.Data.Properties[InternalDragFormat] = paths;
-            if (paths.Any(CompressedFolders.IsEntry))
-            {
-                e.Data.SetData(ShellClipboardIds.Format, await ShellClipboardIds.DragDataAsync(paths));
-                return;
-            }
-            IStorageItem[]? items = await FileDragPayload.ReadWithinAsync(paths, TimeSpan.FromSeconds(1));
-            if (_closed) { e.Cancel = true; return; }
-            if (items is not null) e.Data.SetStorageItems(items, readOnly: false);
-            else e.Data.SetDataProvider(StandardDataFormats.StorageItems, request => ProvideStorageItems(request, paths));
-            e.Data.RequestedOperation = allowed;
-            InteractionTrace.Record("drag-ready", started, new { Count = paths.Length, Ready = items is not null, Allowed = e.AllowedOperations.ToString(), Requested = e.Data.RequestedOperation.ToString() });
-        }
-        catch (Exception ex)
-        {
-            // Every failure ends here: this handler is async void, so an escaping exception would end the app.
-            if (ex is not (IOException or UnauthorizedAccessException or ArgumentException or System.Runtime.InteropServices.COMException)) CrashLog.Write(ex);
-            e.Cancel = true;
-            if (!_closed) _owner.ShowMessage(ex.Message, InfoBarSeverity.Error);
-        }
-        finally
-        {
-            if (e.Cancel)
-            {
-                FinishItemDrag(moved: false);
-            }
-            deferral.Complete();
-        }
+        // The app's own panes and sidebar only need the paths. Supplying storage items and shell IDs lazily via data
+        // providers avoids blocking drag startup with disk/WinRT broker calls, so short or rapid drags never stall or drop.
+        e.Data.Properties[InternalDragFormat] = paths;
+        if (paths.Any(CompressedFolders.IsEntry))
+            e.Data.SetDataProvider(ShellClipboardIds.Format, request => ProvideShellIds(request, paths));
+        else
+            e.Data.SetDataProvider(StandardDataFormats.StorageItems, request => ProvideStorageItems(request, paths));
+        InteractionTrace.Record("drag-ready", data: new { Count = paths.Length, Allowed = e.AllowedOperations.ToString(), Requested = e.Data.RequestedOperation.ToString() });
     }
 
     /// <summary>Supplies the storage items of a drag whose items took too long to resolve before it started.</summary>
@@ -2877,7 +2850,7 @@ public sealed partial class FilePane : UserControl
     {
         e.Handled = true;
         string? target = DropTarget(e);
-        if (target is null)
+        if (target is null || PathTools.IsShellPlace(target))
         {
             e.AcceptedOperation = DataPackageOperation.None;
             return;
@@ -2888,10 +2861,13 @@ public sealed partial class FilePane : UserControl
         bool shift = e.Modifiers.HasFlag(DragDropModifiers.Shift) || Native.IsPhysicalKeyDown(0x10);
         long dropStarted = InteractionTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
         InteractionTrace.Record("drop-input", data: new { Target = target, Control = control, Shift = shift, Modifiers = e.Modifiers.ToString(), Accepted = e.AcceptedOperation.ToString() });
+        List<string> paths = [];
+        bool move = false;
+        bool deferredStart = false;
         try
         {
             string[]? internalPaths = InternalDragPaths(e.DataView);
-            List<string> paths = internalPaths?.ToList() ?? [];
+            paths = internalPaths?.ToList() ?? [];
             if (paths.Count == 0 && e.DataView.Contains(StandardDataFormats.StorageItems))
             {
                 IReadOnlyList<IStorageItem> items = await e.DataView.GetStorageItemsAsync();
@@ -2899,18 +2875,30 @@ public sealed partial class FilePane : UserControl
             }
             // Decided from the same input as the pointer during the drag: the app's own paths. A drag from another
             // program has none there, so it copies unless Shift was held, exactly as the pointer said.
-            bool move = DropPolicy.Moves(control, shift, internalPaths, target);
+            move = DropPolicy.Moves(control, shift, internalPaths, target);
             InteractionTrace.Record("drop-resolved", dropStarted, new { Count = paths.Count, Move = move });
-            if (paths.Count > 0)
-            {
-                bool completed = await CheckedTransfer(paths, target, move);
-                e.AcceptedOperation = completed ? (move ? DataPackageOperation.Move : DataPackageOperation.Copy) : DataPackageOperation.None;
-                InteractionTrace.Record("drop-complete", dropStarted, new { Completed = completed, Move = move });
-            }
-            else
+            bool alreadyIn = move && paths.Count > 0 && paths.All(s => Path.GetDirectoryName(s.TrimEnd('\\')) is { } parent && PathTools.SameLocation(parent, target));
+            bool intoSelf = paths.Any(p => PathTools.IsSameOrInside(target, p));
+            bool unsupportedShell = paths.Any(p => PathTools.IsShellPlace(p) && !CompressedFolders.IsEntry(p));
+            bool stagedMove = move && paths.Any(CompressedFolders.IsStagedLocation);
+            if (paths.Count == 0 || alreadyIn || intoSelf || unsupportedShell || stagedMove)
             {
                 e.AcceptedOperation = DataPackageOperation.None;
+                return;
             }
+            if (internalPaths is null && move)
+            {
+                // External Move drops must report Move only after the transfer actually succeeds, so an external
+                // drag source can never delete files that were cancelled or failed in Nax Explorer.
+                bool completed = await CheckedTransfer(paths, target, move);
+                e.AcceptedOperation = completed ? DataPackageOperation.Move : DataPackageOperation.None;
+                InteractionTrace.Record("drop-complete", dropStarted, new { Completed = completed, Move = move });
+                return;
+            }
+            // Internal drags handle their own pane refreshes inside TransferAsync, and external Copy sources never
+            // delete on Copy, so releasing the deferral here avoids locking drag-and-drop during long transfers.
+            e.AcceptedOperation = DataPackageOperation.Copy;
+            deferredStart = true;
         }
         catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidCastException)
         {
@@ -2919,7 +2907,29 @@ public sealed partial class FilePane : UserControl
         }
         finally
         {
+            // Release the OLE drag deferral immediately after reading the payload so StartDragAsync finishes
+            // and the user can queue additional drag-and-drop tasks while this transfer runs.
             deferral.Complete();
+        }
+        if (deferredStart) _ = RunDroppedTransferAsync(paths, target, move, dropStarted);
+    }
+
+    private async Task RunDroppedTransferAsync(List<string> paths, string target, bool move, long dropStarted)
+    {
+        try
+        {
+            if (_closed) return;
+            bool completed = await CheckedTransfer(paths, target, move);
+            InteractionTrace.Record("drop-complete", dropStarted, new { Completed = completed, Move = move });
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ArgumentException or System.Runtime.InteropServices.COMException or InvalidCastException)
+        {
+            if (!_closed) _owner.ShowMessage(ex.Message, InfoBarSeverity.Error);
+        }
+        catch (Exception ex)
+        {
+            CrashLog.Write(ex);
+            if (!_closed) _owner.ShowMessage(ex.Message, InfoBarSeverity.Error);
         }
     }
 
