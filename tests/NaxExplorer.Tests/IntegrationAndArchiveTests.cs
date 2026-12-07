@@ -285,5 +285,58 @@ internal static class IntegrationAndArchiveTests
             Check.That(extracted.Succeeded, extracted.ErrorMessage ?? "entry extract failed");
             Check.Equal("inside rar docs", File.ReadAllText(Path.Combine(extractOut, "docs", "readme.txt")));
         });
+
+        yield return ("archive_engine_formats_output_directory_without_trailing_backslash_for_non_root_paths",
+            "ArchiveEngine.FormatOutputDirectory strips trailing backslashes from non-root folders with spaces while preserving drive roots.", () =>
+        {
+            Check.Equal(@"C:\Program Files\App Folder", ArchiveEngine.FormatOutputDirectory(@"C:\Program Files\App Folder\"));
+            Check.Equal(@"C:\Program Files\App Folder", ArchiveEngine.FormatOutputDirectory(@"C:\Program Files\App Folder"));
+            Check.Equal(@"C:\", ArchiveEngine.FormatOutputDirectory(@"C:\"));
+        });
+
+        yield return ("archive_browser_extracts_to_spaced_folder_and_stages_nested_entries_without_ancestor_prefix",
+            "When WinRAR is installed, extracting to a folder with spaces succeeds without double-backslash errors, staging nested entries yields leaf item paths without ancestor prefixes, and traversal paths are rejected.", () =>
+        {
+            ArchiveEngineAvailability detected = ArchiveEngine.Detect();
+            if (!detected.HasWinRar || ArchiveBrowser.FindUnRar(detected.WinRarExecutable) is null)
+                throw new SkipException("WinRAR / UnRAR is not installed on this machine.");
+
+            string dir = Fixtures.TempFolder("archive-spaced-stage");
+            string nestedRoot = Path.Combine(dir, "Outer");
+            string subDir = Path.Combine(nestedRoot, "Sub");
+            Directory.CreateDirectory(subDir);
+            File.WriteAllText(Path.Combine(nestedRoot, "one.txt"), "first");
+            File.WriteAllText(Path.Combine(subDir, "two.txt"), "second");
+
+            var created = ArchiveEngine.CompressAsync([nestedRoot], dir, "spaced", ".rar", ArchiveEngineKind.WinRar, detected).GetAwaiter().GetResult();
+            Check.That(created.Succeeded, created.ErrorMessage ?? "compress failed");
+
+            string spacedFullOut = Path.Combine(dir, "Target With Spaces");
+            Directory.CreateDirectory(spacedFullOut);
+            var fullExtracted = ArchiveEngine.ExtractAsync(created.OutputPath!, spacedFullOut + "\\", ArchiveEngineKind.WinRar, detected).GetAwaiter().GetResult();
+            Check.That(fullExtracted.Succeeded, fullExtracted.ErrorMessage ?? "full extract to spaced folder failed");
+            Check.Equal("first", File.ReadAllText(Path.Combine(spacedFullOut, "Outer", "one.txt")));
+
+            string oneLoc = ArchiveBrowser.Location(created.OutputPath!, @"Outer\one.txt");
+            string subLoc = ArchiveBrowser.Location(created.OutputPath!, @"Outer\Sub");
+            string stageRoot = Path.Combine(dir, "Stage With Spaces");
+            StagedArchiveTransfer staged = ArchiveBrowser.StageEntriesForTransferAsync([oneLoc, subLoc], ArchiveEngineKind.WinRar, detected, stageRoot).GetAwaiter().GetResult();
+            try
+            {
+                Check.That(staged.Succeeded, staged.ErrorMessage ?? "stage entries failed");
+                Check.Equal(2, staged.ItemPaths.Count);
+                Check.That(staged.ItemPaths.Any(p => string.Equals(Path.GetFileName(p), "one.txt", StringComparison.OrdinalIgnoreCase) && File.Exists(p)), "staged leaf file should exist");
+                Check.That(staged.ItemPaths.Any(p => string.Equals(Path.GetFileName(p), "Sub", StringComparison.OrdinalIgnoreCase) && Directory.Exists(p) && File.Exists(Path.Combine(p, "two.txt"))), "staged subfolder should preserve its own subtree");
+            }
+            finally
+            {
+                ArchiveBrowser.CleanupStageDirectory(staged.StageDirectory);
+            }
+            Check.That(staged.StageDirectory is null || !Directory.Exists(staged.StageDirectory), "stage directory should be cleaned up");
+
+            string badLoc = ArchiveBrowser.Location(created.OutputPath!, @"..\escape.txt");
+            StagedArchiveTransfer rejected = ArchiveBrowser.StageEntriesForTransferAsync([badLoc], ArchiveEngineKind.WinRar, detected, stageRoot).GetAwaiter().GetResult();
+            Check.That(!rejected.Succeeded, "traversal inner path must be rejected");
+        });
     }
 }

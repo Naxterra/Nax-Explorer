@@ -2783,23 +2783,36 @@ public sealed partial class FilePane : UserControl
 
     private async Task ExtractArchiveEntriesAsync(IReadOnlyList<string> entryPaths, string destination)
     {
+        string? stageDirectory = null;
+        LoadingBar.Visibility = Visibility.Visible;
         try
         {
             ArchiveEngineAvailability detected = ArchiveEngine.Detect(Settings.SevenZipPath, Settings.WinRarPath);
             ArchiveEngineKind active = ArchiveEngine.ResolveActive(Settings, detected);
-            ArchiveOperationResult result = await ArchiveBrowser.ExtractEntriesAsync(entryPaths, destination, active, detected);
+            StagedArchiveTransfer staged = await ArchiveBrowser.StageEntriesForTransferAsync(entryPaths, active, detected);
+            stageDirectory = staged.StageDirectory;
             if (_closed) return;
-            if (!result.Succeeded)
+            if (!staged.Succeeded || staged.ItemPaths.Count == 0)
             {
-                _owner.ShowMessage(result.ErrorMessage ?? Loc.T("ArchiveOperationFailed"), InfoBarSeverity.Error);
+                _owner.ShowMessage(staged.ErrorMessage ?? Loc.T("ArchiveOperationFailed"), InfoBarSeverity.Error);
                 return;
             }
-            _owner.RefreshPanesShowing(destination);
+            if (!_closed && _loadCts is null) LoadingBar.Visibility = Visibility.Collapsed;
+            // Route staged files through CheckedTransfer (in-process IFileOperation) so conflict confirmation and UAC
+            // elevation for protected folders like Program Files work identically to normal copies, while keeping
+            // stageDirectory alive until the transfer finishes.
+            await CheckedTransfer(staged.ItemPaths, destination, move: false, allowExternalHandoff: false);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
             CrashLog.Write(ex);
             if (!_closed) _owner.ShowMessage(ex.Message, InfoBarSeverity.Error);
+        }
+        finally
+        {
+            if (stageDirectory is not null)
+                _ = Task.Run(() => ArchiveBrowser.CleanupStageDirectory(stageDirectory));
+            if (!_closed && _loadCts is null) LoadingBar.Visibility = Visibility.Collapsed;
         }
     }
 

@@ -191,6 +191,21 @@ public static class ArchiveEngine
     }
 
     /// <summary>
+    /// Formats a destination directory for archive CLI switches (-op for WinRAR/UnRAR, -o for 7-Zip) without a
+    /// trailing backslash on non-root folders. Passing a trailing backslash inside ProcessStartInfo.ArgumentList
+    /// for a path containing spaces doubles the backslash before the closing quote, which WinRAR/UnRAR rejects
+    /// with ERROR_INVALID_NAME on extended-length paths.
+    /// </summary>
+    internal static string FormatOutputDirectory(string destinationDirectory)
+    {
+        string full = Path.GetFullPath(destinationDirectory);
+        string? root = Path.GetPathRoot(full);
+        if (!string.IsNullOrEmpty(root) && string.Equals(full, root, StringComparison.OrdinalIgnoreCase))
+            return root;
+        return full.TrimEnd('\\', '/');
+    }
+
+    /// <summary>
     /// Extracts an archive to <paramref name="destinationDirectory"/> using the selected engine. Never overwrites
     /// existing files silently: WinRAR prompts on collision, 7-Zip auto-renames collisions (-aou), and Windows ZIP
     /// extraction skips/renames safely into a clean destination.
@@ -209,13 +224,13 @@ public static class ArchiveEngine
 
         Directory.CreateDirectory(destinationDirectory);
         ArchiveEngineAvailability detected = availability ?? Detect();
+        string outputDir = FormatOutputDirectory(destinationDirectory);
 
         if (kind == ArchiveEngineKind.WinRar && detected.HasWinRar)
         {
-            string destWithSlash = destinationDirectory.EndsWith('\\') ? destinationDirectory : destinationDirectory + "\\";
             return await RunProcessAsync(
                 detected.WinRarExecutable!,
-                ["x", "-ibck", archivePath, destWithSlash],
+                ["x", "-ibck", $"-op{outputDir}", archivePath],
                 destinationDirectory,
                 token);
         }
@@ -224,7 +239,7 @@ public static class ArchiveEngine
         {
             return await RunProcessAsync(
                 detected.SevenZipExecutable!,
-                ["x", "-aou", "-p", $"-o{destinationDirectory}", archivePath],
+                ["x", "-aou", "-p", $"-o{outputDir}", archivePath],
                 destinationDirectory,
                 token);
         }

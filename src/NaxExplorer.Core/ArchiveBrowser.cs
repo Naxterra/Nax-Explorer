@@ -8,6 +8,8 @@ namespace NaxExplorer.Core;
 
 public sealed record ArchiveItem(string RelativePath, bool IsDirectory, long Size, DateTime ModifiedUtc);
 
+public sealed record StagedArchiveTransfer(bool Succeeded, string? StageDirectory, IReadOnlyList<string> ItemPaths, string? ErrorMessage);
+
 /// <summary>
 /// Virtual in-pane browser for archives handled by installed WinRAR (UnRAR.exe / Rar.exe) or 7-Zip (7z.exe).
 /// Parses the full archive listing once per file timestamp/size and caches it in memory so navigating subfolders
@@ -219,6 +221,99 @@ public static partial class ArchiveBrowser
         return new(true, stagedFile, null);
     }
 
+    /// <summary>
+    /// Extracts one or more selected archive entries into a unique temporary staging directory so the caller can hand
+    /// the staged leaf files and folders directly to Windows IFileOperation (preserving conflict confirmation, UAC
+    /// elevation for protected folders like Program Files, and stripping ancestor archive subfolders).
+    /// </summary>
+    public static async Task<StagedArchiveTransfer> StageEntriesForTransferAsync(
+        IReadOnlyList<string> entryLocations,
+        ArchiveEngineKind kind,
+        ArchiveEngineAvailability? availability = null,
+        string? tempRoot = null,
+        CancellationToken token = default)
+    {
+        if (entryLocations.Count == 0) return new(false, null, [], "No items selected.");
+        if (!TrySplit(entryLocations[0], out string archivePath, out _))
+            return new(false, null, [], "Not an archive location.");
+        if (!File.Exists(archivePath))
+            return new(false, null, [], "Archive file was not found.");
+
+        var innerPaths = new List<string>(entryLocations.Count);
+        foreach (string loc in entryLocations)
+        {
+            if (TrySplit(loc, out string a, out string inner)
+                && PathTools.SameLocation(a, archivePath)
+                && inner.Length > 0)
+            {
+                innerPaths.Add(inner);
+            }
+        }
+
+        string root = tempRoot ?? DefaultTempRoot;
+        string stageDir = Path.Combine(root, Guid.NewGuid().ToString("N")[..12]);
+        string fullStageDir = Path.GetFullPath(stageDir);
+        string stagePrefix = fullStageDir.EndsWith(Path.DirectorySeparatorChar)
+            ? fullStageDir
+            : fullStageDir + Path.DirectorySeparatorChar;
+
+        foreach (string inner in innerPaths)
+        {
+            string candidate = Path.GetFullPath(Path.Combine(fullStageDir, inner));
+            if (!candidate.StartsWith(stagePrefix, StringComparison.OrdinalIgnoreCase))
+                return new(false, null, [], "Archive entry has an unsafe path.");
+        }
+
+        Directory.CreateDirectory(fullStageDir);
+        ArchiveEngineAvailability detected = availability ?? ArchiveEngine.Detect();
+        ArchiveOperationResult extracted = innerPaths.Count > 0
+            ? await ExtractSpecificAsync(archivePath, innerPaths, fullStageDir, flatten: false, kind, detected, token)
+            : await ArchiveEngine.ExtractAsync(archivePath, fullStageDir, kind, detected, token);
+
+        if (!extracted.Succeeded)
+        {
+            TryDeleteDirectory(fullStageDir);
+            return new(false, null, [], extracted.ErrorMessage ?? "Could not extract archive entries.");
+        }
+
+        var stagedItems = new List<string>(innerPaths.Count > 0 ? innerPaths.Count : 8);
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        if (innerPaths.Count > 0)
+        {
+            foreach (string inner in innerPaths)
+            {
+                string candidate = Path.GetFullPath(Path.Combine(fullStageDir, inner));
+                if (!candidate.StartsWith(stagePrefix, StringComparison.OrdinalIgnoreCase)) continue;
+                if ((File.Exists(candidate) || Directory.Exists(candidate)) && seen.Add(candidate))
+                    stagedItems.Add(candidate);
+            }
+        }
+        else
+        {
+            foreach (string entry in Directory.EnumerateFileSystemEntries(fullStageDir))
+            {
+                if (seen.Add(entry)) stagedItems.Add(entry);
+            }
+        }
+
+        if (stagedItems.Count == 0)
+        {
+            TryDeleteDirectory(fullStageDir);
+            return new(false, null, [], "Archive entries were not extracted.");
+        }
+
+        PropagateZoneIdentifierRecursive(archivePath, stagedItems);
+        return new(true, fullStageDir, stagedItems, null);
+    }
+
+    /// <summary>Deletes a temporary staging directory created by <see cref="StageEntriesForTransferAsync"/>.</summary>
+    public static void CleanupStageDirectory(string? stageDirectory)
+    {
+        if (!string.IsNullOrWhiteSpace(stageDirectory) && Directory.Exists(stageDirectory))
+            TryDeleteDirectory(stageDirectory);
+    }
+
     /// <summary>Extracts one or more archive entries (files or subfolders) into <paramref name="destinationDirectory"/> without silent overwrites.</summary>
     public static async Task<ArchiveOperationResult> ExtractEntriesAsync(
         IReadOnlyList<string> entryLocations,
@@ -258,20 +353,20 @@ public static partial class ArchiveBrowser
         CancellationToken token)
     {
         string ext = Path.GetExtension(archivePath);
+        string outputDir = ArchiveEngine.FormatOutputDirectory(destinationDirectory);
+
         if (RarExtensions.Contains(ext) && FindUnRar(detected.WinRarExecutable) is { } unrar)
         {
-            string destWithSlash = destinationDirectory.EndsWith('\\') ? destinationDirectory : destinationDirectory + "\\";
             // -or auto-renames collisions instead of silently overwriting existing files; -p- never hangs on passwords.
-            var args = new List<string> { flatten ? "e" : "x", "-or", "-p-", archivePath };
+            // -op<dir> avoids passing a trailing backslash through ProcessStartInfo.ArgumentList (which doubles it when quoted).
+            var args = new List<string> { flatten ? "e" : "x", "-or", "-p-", $"-op{outputDir}", archivePath };
             args.AddRange(innerPaths);
-            args.Add(destWithSlash);
             (ArchiveOperationResult res, int exitCode) = await RunProcessWithCodeAsync(unrar, args, destinationDirectory, oemEncoding: true, token);
             // Exit code 11 = wrong/missing password: let WinRAR's GUI prompt for the password interactively.
             if (!res.Succeeded && exitCode == 11 && detected.HasWinRar)
             {
-                var guiArgs = new List<string> { flatten ? "e" : "x", "-or", archivePath };
+                var guiArgs = new List<string> { flatten ? "e" : "x", "-or", $"-op{outputDir}", archivePath };
                 guiArgs.AddRange(innerPaths);
-                guiArgs.Add(destWithSlash);
                 (res, _) = await RunProcessWithCodeAsync(detected.WinRarExecutable!, guiArgs, destinationDirectory, oemEncoding: true, token);
             }
             return res;
@@ -279,17 +374,15 @@ public static partial class ArchiveBrowser
 
         if (detected.HasSevenZip)
         {
-            var args = new List<string> { flatten ? "e" : "x", "-aou", "-p", $"-o{destinationDirectory}", archivePath };
+            var args = new List<string> { flatten ? "e" : "x", "-aou", "-p", $"-o{outputDir}", archivePath };
             args.AddRange(innerPaths);
             return await RunProcessOutputAsync(detected.SevenZipExecutable!, args, destinationDirectory, oemEncoding: false, token);
         }
 
         if (detected.HasWinRar)
         {
-            string destWithSlash = destinationDirectory.EndsWith('\\') ? destinationDirectory : destinationDirectory + "\\";
-            var args = new List<string> { flatten ? "e" : "x", "-or", "-p-", "-ibck", archivePath };
+            var args = new List<string> { flatten ? "e" : "x", "-or", "-p-", "-ibck", $"-op{outputDir}", archivePath };
             args.AddRange(innerPaths);
-            args.Add(destWithSlash);
             return await RunProcessOutputAsync(detected.WinRarExecutable!, args, destinationDirectory, oemEncoding: true, token);
         }
 
@@ -609,6 +702,29 @@ public static partial class ArchiveBrowser
             string sourceAds = sourceArchive + ":Zone.Identifier";
             if (!File.Exists(sourceAds)) return;
             File.WriteAllText(targetFile + ":Zone.Identifier", File.ReadAllText(sourceAds));
+        }
+        catch { }
+    }
+
+    private static void PropagateZoneIdentifierRecursive(string sourceArchive, IReadOnlyList<string> stagedItems)
+    {
+        try
+        {
+            string sourceAds = sourceArchive + ":Zone.Identifier";
+            if (!File.Exists(sourceAds)) return;
+            string adsContent = File.ReadAllText(sourceAds);
+            foreach (string item in stagedItems)
+            {
+                if (File.Exists(item))
+                {
+                    try { File.WriteAllText(item + ":Zone.Identifier", adsContent); } catch { }
+                }
+                else if (Directory.Exists(item))
+                {
+                    foreach (string file in Directory.EnumerateFiles(item, "*", SearchOption.AllDirectories))
+                        try { File.WriteAllText(file + ":Zone.Identifier", adsContent); } catch { }
+                }
+            }
         }
         catch { }
     }
