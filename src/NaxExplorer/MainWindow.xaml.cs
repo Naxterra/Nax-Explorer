@@ -176,7 +176,7 @@ public sealed partial class MainWindow : Window
         {
             // Switching to another window keeps the selection, as in Explorer, so the user finds it again on return.
             bool active = args.WindowActivationState != WindowActivationState.Deactivated;
-            IsWindowActive = active;
+            _windowActive = active;
             _shellWindow.Activated(active);
             if (!active) return;
             uint currentDrives = Native.GetLogicalDrives();
@@ -254,7 +254,8 @@ public sealed partial class MainWindow : Window
     internal bool IsDark => Root.ActualTheme == ElementTheme.Dark;
 
     internal FilePane ActivePane => _active;
-    internal bool IsWindowActive { get; private set; }
+    private bool _windowActive;
+    internal bool IsWindowActive => _windowActive || Native.GetForegroundWindow() == Hwnd;
 
     internal HashSet<string> CutPaths => _cut;
 

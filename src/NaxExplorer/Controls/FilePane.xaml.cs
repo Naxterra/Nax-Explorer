@@ -1352,6 +1352,11 @@ public sealed partial class FilePane : UserControl
         // Correcting a click or updating a selection box can raise this once per row.
         // Recalculate the status and preview once after that batch, not for every item.
         if (_adjustingSelection) return;
+        if (_renameEdit.IsActive && _renameItem is { } renaming && !CurrentList.SelectedItems.Contains(renaming))
+        {
+            if (_renameBox is { } box) CommitRename(renaming, box.Text);
+            else EndRenameEdit();
+        }
         long started = InteractionTrace.Enabled ? Stopwatch.GetTimestamp() : 0;
         NotifySelectionChanged();
         if (started != 0)
@@ -2262,7 +2267,7 @@ public sealed partial class FilePane : UserControl
 
     private void FocusRenameBox(TextBox box, FileItem item)
     {
-        if (_closed || !_owner.IsWindowActive || item != _renameItem || !item.IsRenaming || !box.IsLoaded) return;
+        if (_closed || item != _renameItem || !item.IsRenaming || !box.IsLoaded) return;
         if (box.FocusState == FocusState.Unfocused)
         {
             box.UpdateLayout();
@@ -2279,9 +2284,9 @@ public sealed partial class FilePane : UserControl
     {
         try
         {
-            if (_closed || !_owner.IsWindowActive || item != _renameItem || !item.IsRenaming || !box.IsLoaded) return;
+            if (_closed || item != _renameItem || !item.IsRenaming || !box.IsLoaded) return;
             await FocusManager.TryFocusAsync(box, FocusState.Keyboard);
-            if (_closed || !_owner.IsWindowActive || item != _renameItem || !item.IsRenaming || !box.IsLoaded) return;
+            if (_closed || item != _renameItem || !item.IsRenaming || !box.IsLoaded) return;
             if (box.FocusState != FocusState.Unfocused && _renameEdit.TakeInitialSelection(out int length))
                 box.Select(0, length);
         }
