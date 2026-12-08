@@ -1797,6 +1797,7 @@ public sealed partial class FilePane : UserControl
 
     private void List_DoubleTapped(object sender, DoubleTappedRoutedEventArgs e)
     {
+        if (_renameEdit.IsActive || KeyIsInsideEditor(e.OriginalSource as DependencyObject, sender as DependencyObject)) return;
         if ((e.OriginalSource as FrameworkElement)?.DataContext is FileItem item) OpenItem(item);
     }
 
@@ -2204,16 +2205,37 @@ public sealed partial class FilePane : UserControl
 
     internal void BeginRename()
     {
-        if (_renaming || _renameEdit.IsActive) return;
+        if (_renaming || _renameEdit.IsActive || _tab.Search is not null) return;
         if (SelectedItems is not [var item, ..] || item.Entry.Kind == EntryKind.Drive || PathTools.IsVirtualPlace(item.Entry.FullPath)) return;
-        CurrentList.SelectedItems.Clear();
-        CurrentList.SelectedItem = item;
-        CurrentList.ScrollIntoView(item);
+        ListViewBase list = CurrentList;
+        if (list.SelectedItems.Count != 1 || !ReferenceEquals(list.SelectedItem, item))
+        {
+            _adjustingSelection = true;
+            try
+            {
+                list.SelectedItems.Clear();
+                list.SelectedItem = item;
+            }
+            finally { _adjustingSelection = false; }
+            NotifySelectionChanged();
+        }
+        if (list.ContainerFromItem(item) is null) list.ScrollIntoView(item);
+        list.CanDragItems = false;
         _typed = "";
         _refreshVersion++;
         _renameItem = item;
         _renameEdit.Begin(item.Entry.Name, item.Entry.Kind == EntryKind.File);
         item.IsRenaming = true;
+        if (list.ContainerFromItem(item) is FrameworkElement container)
+        {
+            container.UpdateLayout();
+            if (container.FindDescendant<TextBox>() is { } box && box.IsLoaded)
+            {
+                _renameBox = box;
+                if (box.Text != _renameEdit.Text) box.Text = _renameEdit.Text;
+                FocusRenameBox(box, item);
+            }
+        }
     }
 
     /// <summary>
@@ -2228,19 +2250,45 @@ public sealed partial class FilePane : UserControl
 
     private void RenameBox_Loaded(object sender, RoutedEventArgs e)
     {
-        if (sender is not TextBox box || box.DataContext is not FileItem item || item != _renameItem) return;
+        if (sender is not TextBox box) return;
+        FileItem? item = box.DataContext as FileItem ?? _renameItem;
+        if (item is null || item != _renameItem) return;
         _renameBox = box;
-        box.Text = _renameEdit.Text;
+        if (box.Text != _renameEdit.Text) box.Text = _renameEdit.Text;
         FocusRenameBox(box, item);
-        // Focus is given again once a closing menu has put it back on its button.
+        // Focus is given again once a closing menu or list key handler has settled.
         DispatcherQueue.SafeEnqueue(DispatcherQueuePriority.Low, () => FocusRenameBox(box, item));
     }
 
     private void FocusRenameBox(TextBox box, FileItem item)
     {
         if (_closed || !_owner.IsWindowActive || item != _renameItem || !item.IsRenaming || !box.IsLoaded) return;
-        if (box.FocusState == FocusState.Unfocused && !box.Focus(FocusState.Programmatic)) return;
+        if (box.FocusState == FocusState.Unfocused)
+        {
+            box.UpdateLayout();
+            if (!box.Focus(FocusState.Keyboard) || box.FocusState == FocusState.Unfocused)
+            {
+                _ = TryFocusRenameBoxAsync(box, item);
+                return;
+            }
+        }
         if (_renameEdit.TakeInitialSelection(out int length)) box.Select(0, length);
+    }
+
+    private async Task TryFocusRenameBoxAsync(TextBox box, FileItem item)
+    {
+        try
+        {
+            if (_closed || !_owner.IsWindowActive || item != _renameItem || !item.IsRenaming || !box.IsLoaded) return;
+            await FocusManager.TryFocusAsync(box, FocusState.Keyboard);
+            if (_closed || !_owner.IsWindowActive || item != _renameItem || !item.IsRenaming || !box.IsLoaded) return;
+            if (box.FocusState != FocusState.Unfocused && _renameEdit.TakeInitialSelection(out int length))
+                box.Select(0, length);
+        }
+        catch (Exception ex) when (ex is System.Runtime.InteropServices.COMException or InvalidOperationException)
+        {
+            // The row was recycled or closed while focus was moving.
+        }
     }
 
     private void RenameBox_TextChanged(object sender, TextChangedEventArgs e)
@@ -2254,6 +2302,11 @@ public sealed partial class FilePane : UserControl
         if (_renameItem is { } item) item.IsRenaming = false;
         _renameItem = null;
         _renameBox = null;
+        if (!IsSelectingWithMouse)
+        {
+            List.CanDragItems = true;
+            Thumbs.CanDragItems = true;
+        }
         if (_refreshAfterRename && !_renaming && !_closed)
         {
             _refreshAfterRename = false;
@@ -2263,7 +2316,9 @@ public sealed partial class FilePane : UserControl
 
     private void RenameBox_KeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (sender is not TextBox { DataContext: FileItem item } box) return;
+        if (sender is not TextBox box) return;
+        FileItem? item = box.DataContext as FileItem ?? _renameItem;
+        if (item is null || item != _renameItem) return;
         if (e.Key == VirtualKey.Enter)
         {
             e.Handled = true;
@@ -2279,8 +2334,10 @@ public sealed partial class FilePane : UserControl
 
     private void RenameBox_LostFocus(object sender, RoutedEventArgs e)
     {
-        if (sender is not TextBox { DataContext: FileItem item } box) return;
-        if (item.IsRenaming && item == _renameItem && _owner.IsWindowActive && FocusWentAstray(box))
+        if (sender is not TextBox box) return;
+        FileItem? item = box.DataContext as FileItem ?? _renameItem;
+        if (item is null || item != _renameItem) return;
+        if (item.IsRenaming && _owner.IsWindowActive && FocusWentAstray(box))
         {
             DispatcherQueue.SafeEnqueue(DispatcherQueuePriority.Low, () => FocusRenameBox(box, item));
             return;

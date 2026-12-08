@@ -45,6 +45,7 @@
                 <TextBlock Grid.Column="1" Margin="6,0,8,0" Text="{x:Bind DisplayName, Mode=OneWay}" Foreground="{x:Bind NameBrush, Mode=OneWay}"
                            Visibility="{x:Bind NameVisibility, Mode=OneWay}" Style="{StaticResource CellTextStyle}" />
                 <TextBox x:Name="RenameBox" Grid.Column="1" Margin="0,1,8,1" Padding="6,3" MinHeight="26" FontSize="13"
+                         IsSpellCheckEnabled="False" IsTextPredictionEnabled="False"
                          x:Load="{x:Bind IsRenaming, Mode=OneWay}" Text="{x:Bind Entry.Name}"
                          Loaded="RenameBox_Loaded" TextChanged="RenameBox_TextChanged" KeyDown="RenameBox_KeyDown" LostFocus="RenameBox_LostFocus" />
                 <TextBlock Grid.Column="2" Margin="8,0" Text="{x:Bind DateText, Mode=OneWay}" Style="{StaticResource SecondaryCellTextStyle}" />
@@ -131,6 +132,7 @@
                 <TextBlock Grid.Row="1" Text="{x:Bind DisplayName, Mode=OneWay}" Foreground="{x:Bind NameBrush, Mode=OneWay}" Visibility="{x:Bind NameVisibility, Mode=OneWay}"
                            TextAlignment="Center" TextWrapping="Wrap" MaxLines="2" TextTrimming="CharacterEllipsis" FontSize="12" HorizontalAlignment="Center" />
                 <TextBox x:Name="RenameBox" Grid.Row="1" x:Load="{x:Bind IsRenaming, Mode=OneWay}" Text="{x:Bind Entry.Name}" FontSize="12" Padding="4,2" MinHeight="24"
+                         IsSpellCheckEnabled="False" IsTextPredictionEnabled="False"
                          Loaded="RenameBox_Loaded" TextChanged="RenameBox_TextChanged" KeyDown="RenameBox_KeyDown" LostFocus="RenameBox_LostFocus" />
             </Grid>
         </DataTemplate>

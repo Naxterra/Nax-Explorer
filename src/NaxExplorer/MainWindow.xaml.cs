@@ -2281,6 +2281,9 @@ public sealed partial class MainWindow : Window
             case VirtualKey.F4 when !alt:
                 _active.FocusAddress();
                 break;
+            case VirtualKey.F2 when !inText:
+                _active.BeginRename();
+                break;
             case VirtualKey.F when ctrl:
             case VirtualKey.E when ctrl:
             case VirtualKey.F3:
