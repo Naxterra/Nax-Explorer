@@ -30,35 +30,64 @@
                 <AppBarSeparator />
                 <Button Style="{StaticResource ToolbarButtonStyle}" Click="RotateLeft_Click" AutomationProperties.Name="{local:T Key=RotateLeftTip}" ToolTipService.ToolTip="{local:T Key=RotateLeftTip}"><FontIcon Glyph="&#xE7AD;" FontSize="15" /></Button>
                 <Button Style="{StaticResource ToolbarButtonStyle}" Click="RotateRight_Click" AutomationProperties.Name="{local:T Key=RotateRightTip}" ToolTipService.ToolTip="{local:T Key=RotateRightTip}"><FontIcon Glyph="&#xE7AD;" FontSize="15" RenderTransformOrigin="0.5,0.5"><FontIcon.RenderTransform><ScaleTransform ScaleX="-1" /></FontIcon.RenderTransform></FontIcon></Button>
+                <Button Style="{StaticResource ToolbarButtonStyle}" Click="FlipHorizontal_Click" AutomationProperties.Name="{local:T Key=FlipHorizontalTip}" ToolTipService.ToolTip="{local:T Key=FlipHorizontalTip}"><FontIcon Glyph="&#xE8AB;" FontSize="15" /></Button>
+                <Button Style="{StaticResource ToolbarButtonStyle}" Click="FlipVertical_Click" AutomationProperties.Name="{local:T Key=FlipVerticalTip}" ToolTipService.ToolTip="{local:T Key=FlipVerticalTip}"><FontIcon Glyph="&#xE8CB;" FontSize="15" /></Button>
                 <AppBarSeparator />
+                <Button x:Name="SlideshowButton" Style="{StaticResource ToolbarButtonStyle}" Click="Slideshow_Click" AutomationProperties.Name="{local:T Key=SlideshowTip}" ToolTipService.ToolTip="{local:T Key=SlideshowTip}"><FontIcon x:Name="SlideshowGlyph" Glyph="&#xE768;" FontSize="15" /></Button>
+                <Button x:Name="WallpaperButton" Style="{StaticResource ToolbarButtonStyle}" Click="WallpaperButton_Click" AutomationProperties.Name="{local:T Key=SetAsBackgroundTip}" ToolTipService.ToolTip="{local:T Key=SetAsBackgroundTip}"><FontIcon Glyph="&#xE7F4;" FontSize="15" /></Button>
+                <ToggleButton x:Name="InfoToggleButton" Click="InfoToggle_Click" Background="Transparent" BorderThickness="0" Padding="8,6" MinWidth="32" CornerRadius="6" AutomationProperties.Name="{local:T Key=FileInfoTip}" ToolTipService.ToolTip="{local:T Key=FileInfoTip}"><FontIcon Glyph="&#xE946;" FontSize="15" /></ToggleButton>
                 <Button Style="{StaticResource ToolbarButtonStyle}" Click="FullScreen_Click" AutomationProperties.Name="{local:T Key=FullScreenTip}" ToolTipService.ToolTip="{local:T Key=FullScreenTip}"><FontIcon x:Name="FullScreenGlyph" Glyph="&#xE740;" FontSize="15" /></Button>
-                <Button Style="{StaticResource ToolbarButtonStyle}" Click="OpenExternal_Click" AutomationProperties.Name="{local:T Key=OpenExternalTip}" ToolTipService.ToolTip="{local:T Key=OpenExternalTip}"><FontIcon Glyph="&#xE8A7;" FontSize="15" /></Button>
                 <Button Style="{StaticResource ToolbarButtonStyle}" Click="Delete_Click" AutomationProperties.Name="{local:T Key=DeleteTip}" ToolTipService.ToolTip="{local:T Key=DeleteTip}"><FontIcon Glyph="&#xE74D;" FontSize="15" Foreground="#EF4444" /></Button>
+                <Button x:Name="MoreButton" Style="{StaticResource ToolbarButtonStyle}" Click="More_Click" AutomationProperties.Name="{local:T Key=ViewerMoreTip}" ToolTipService.ToolTip="{local:T Key=ViewerMoreTip}"><FontIcon Glyph="&#xE712;" FontSize="15" /></Button>
                 <Button Style="{StaticResource ToolbarButtonStyle}" Click="Close_Click" AutomationProperties.Name="{local:T Key=CloseViewerTip}" ToolTipService.ToolTip="{local:T Key=CloseViewerTip}"><FontIcon Glyph="&#xE711;" FontSize="15" /></Button>
             </StackPanel>
         </Grid>
 
-        <Grid x:Name="Stage" Grid.Row="1" SizeChanged="Stage_SizeChanged">
-            <ScrollViewer x:Name="Scroller" ZoomMode="Enabled" MinZoomFactor="0.1" MaxZoomFactor="32"
-                          HorizontalScrollMode="Auto" VerticalScrollMode="Auto" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"
-                          ViewChanged="Scroller_ViewChanged" IsTabStop="False">
-                <!-- Never smaller than the window at the current zoom, so a small picture stays centred. -->
-                <Grid x:Name="Canvas" Background="Transparent" DoubleTapped="Canvas_DoubleTapped"
-                      PointerPressed="Canvas_PointerPressed" PointerMoved="Canvas_PointerMoved" PointerReleased="Canvas_PointerReleased" PointerWheelChanged="Canvas_PointerWheelChanged">
-                    <Image x:Name="Picture" Stretch="Fill" HorizontalAlignment="Center" VerticalAlignment="Center" />
-                </Grid>
-            </ScrollViewer>
-            <ProgressRing x:Name="Busy" Width="40" Height="40" IsActive="False" IsHitTestVisible="False" />
-            <TextBlock x:Name="ErrorText" HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap" MaxWidth="520" TextAlignment="Center"
-                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed" />
-            <Button x:Name="PreviousButton" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="16,0,0,0" Width="44" Height="44" CornerRadius="22" Padding="0"
-                    Click="Previous_Click" Opacity="0.85" AutomationProperties.Name="{local:T Key=PreviousTip}" ToolTipService.ToolTip="{local:T Key=PreviousTip}">
-                <FontIcon Glyph="&#xE76B;" FontSize="16" />
-            </Button>
-            <Button x:Name="NextButton" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,16,0" Width="44" Height="44" CornerRadius="22" Padding="0"
-                    Click="Next_Click" Opacity="0.85" AutomationProperties.Name="{local:T Key=NextTip}" ToolTipService.ToolTip="{local:T Key=NextTip}">
-                <FontIcon Glyph="&#xE76C;" FontSize="16" />
-            </Button>
+        <Grid Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition Width="Auto" />
+            </Grid.ColumnDefinitions>
+
+            <Grid x:Name="Stage" SizeChanged="Stage_SizeChanged">
+                <ScrollViewer x:Name="Scroller" ZoomMode="Enabled" MinZoomFactor="0.1" MaxZoomFactor="32"
+                              HorizontalScrollMode="Auto" VerticalScrollMode="Auto" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Auto"
+                              ViewChanged="Scroller_ViewChanged" IsTabStop="False">
+                    <!-- Never smaller than the window at the current zoom, so a small picture stays centred. -->
+                    <Grid x:Name="Canvas" Background="Transparent" DoubleTapped="Canvas_DoubleTapped" RightTapped="Canvas_RightTapped"
+                          PointerPressed="Canvas_PointerPressed" PointerMoved="Canvas_PointerMoved" PointerReleased="Canvas_PointerReleased" PointerWheelChanged="Canvas_PointerWheelChanged">
+                        <Image x:Name="Picture" Stretch="Fill" HorizontalAlignment="Center" VerticalAlignment="Center" />
+                    </Grid>
+                </ScrollViewer>
+                <ProgressRing x:Name="Busy" Width="40" Height="40" IsActive="False" IsHitTestVisible="False" />
+                <TextBlock x:Name="ErrorText" HorizontalAlignment="Center" VerticalAlignment="Center" TextWrapping="Wrap" MaxWidth="520" TextAlignment="Center"
+                           Foreground="{ThemeResource TextFillColorSecondaryBrush}" Visibility="Collapsed" />
+                <Button x:Name="PreviousButton" HorizontalAlignment="Left" VerticalAlignment="Center" Margin="16,0,0,0" Width="44" Height="44" CornerRadius="22" Padding="0"
+                        Click="Previous_Click" Opacity="0.85" AutomationProperties.Name="{local:T Key=PreviousTip}" ToolTipService.ToolTip="{local:T Key=PreviousTip}">
+                    <FontIcon Glyph="&#xE76B;" FontSize="16" />
+                </Button>
+                <Button x:Name="NextButton" HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,16,0" Width="44" Height="44" CornerRadius="22" Padding="0"
+                        Click="Next_Click" Opacity="0.85" AutomationProperties.Name="{local:T Key=NextTip}" ToolTipService.ToolTip="{local:T Key=NextTip}">
+                    <FontIcon Glyph="&#xE76C;" FontSize="16" />
+                </Button>
+                <InfoBar x:Name="ViewerMessage" VerticalAlignment="Bottom" HorizontalAlignment="Center" MaxWidth="640" Margin="16,0,16,20" IsOpen="False" IsClosable="True" />
+            </Grid>
+
+            <!-- Collapsible File Info / EXIF panel -->
+            <Border x:Name="InfoPanel" Grid.Column="1" Width="300" Visibility="Collapsed"
+                    Background="{ThemeResource CardBackgroundFillColorDefaultBrush}"
+                    BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}" BorderThickness="1,0,0,0">
+                <ScrollViewer VerticalScrollBarVisibility="Auto">
+                    <StackPanel Padding="16,12,16,16" Spacing="12">
+                        <TextBlock Text="{local:T Key=FileInfoTitle}" FontSize="15" FontWeight="SemiBold" />
+                        <StackPanel x:Name="InfoFields" Spacing="10" />
+                        <StackPanel Orientation="Horizontal" Spacing="8" Margin="0,4,0,0">
+                            <Button Content="{local:T Key=CopyPath}" Click="CopyPath_Click" />
+                            <Button Content="{local:T Key=Properties}" Click="Properties_Click" />
+                        </StackPanel>
+                    </StackPanel>
+                </ScrollViewer>
+            </Border>
         </Grid>
     </Grid>
 </UserControl>

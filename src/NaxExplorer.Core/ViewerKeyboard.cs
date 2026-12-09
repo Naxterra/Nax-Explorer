@@ -2,14 +2,54 @@ using Windows.System;
 
 namespace NaxExplorer.Core;
 
-public enum ViewerCommand { None, Close, Previous, Next, First, Last, ZoomIn, ZoomOut, Fit, ActualSize, Rotate, FullScreen, Delete, OpenExternal }
+public enum ViewerCommand
+{
+    None,
+    Close,
+    Previous,
+    Next,
+    First,
+    Last,
+    ZoomIn,
+    ZoomOut,
+    Fit,
+    ActualSize,
+    Rotate,
+    FlipHorizontal,
+    FlipVertical,
+    Slideshow,
+    ToggleInfo,
+    CopyImage,
+    CopyFile,
+    SaveAs,
+    Print,
+    Properties,
+    FullScreen,
+    Delete,
+    OpenExternal,
+}
 
 /// <summary>Viewer shortcuts take precedence over scrolling and covered file lists.</summary>
 public static class ViewerKeyboard
 {
-    public static ViewerCommand Command(VirtualKey key, bool visible, bool buttonFocused = false, bool control = false, bool alt = false)
+    public static ViewerCommand Command(VirtualKey key, bool visible, bool buttonFocused = false, bool control = false, bool alt = false, bool shift = false)
     {
-        if (!visible || control || alt) return ViewerCommand.None;
+        if (!visible) return ViewerCommand.None;
+        if (control && alt) return ViewerCommand.None;
+        if (control)
+        {
+            return key switch
+            {
+                VirtualKey.C => shift ? ViewerCommand.CopyFile : ViewerCommand.CopyImage,
+                VirtualKey.S => ViewerCommand.SaveAs,
+                VirtualKey.P => ViewerCommand.Print,
+                _ => ViewerCommand.None,
+            };
+        }
+        if (alt)
+        {
+            return key == VirtualKey.Enter ? ViewerCommand.Properties : ViewerCommand.None;
+        }
         // Space and Enter activate a focused toolbar button in the usual way.
         if (buttonFocused && key is VirtualKey.Space or VirtualKey.Enter) return ViewerCommand.None;
         return key switch
@@ -24,6 +64,10 @@ public static class ViewerKeyboard
             VirtualKey.Number0 or VirtualKey.NumberPad0 => ViewerCommand.Fit,
             VirtualKey.Number1 or VirtualKey.NumberPad1 => ViewerCommand.ActualSize,
             VirtualKey.R => ViewerCommand.Rotate,
+            VirtualKey.H => ViewerCommand.FlipHorizontal,
+            VirtualKey.V => ViewerCommand.FlipVertical,
+            VirtualKey.F5 => ViewerCommand.Slideshow,
+            VirtualKey.I => ViewerCommand.ToggleInfo,
             VirtualKey.F11 or VirtualKey.F => ViewerCommand.FullScreen,
             VirtualKey.Delete => ViewerCommand.Delete,
             VirtualKey.Enter => ViewerCommand.OpenExternal,

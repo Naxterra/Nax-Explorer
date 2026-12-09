@@ -1,3 +1,4 @@
+using System.Globalization;
 using Microsoft.UI.Input;
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
@@ -5,9 +6,11 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.Windows.Storage.Pickers;
 using NaxExplorer.Core;
 using NaxExplorer.Services;
 using NaxExplorer.Shell;
+using Windows.ApplicationModel.DataTransfer;
 using Windows.System;
 using DispatcherQueuePriority = Microsoft.UI.Dispatching.DispatcherQueuePriority;
 
@@ -15,8 +18,9 @@ namespace NaxExplorer.Controls;
 
 /// <summary>
 /// The built-in picture viewer over the whole window. It steps through the pictures of the folder with the arrow keys,
-/// zooms with the mouse wheel around the pointer, pans by dragging, turns pictures for viewing without changing the
-/// file, and has a full-screen mode. The next picture is decoded ahead, so stepping forward is instant.
+/// zooms with the mouse wheel around the pointer, pans by dragging, turns and flips pictures for viewing without
+/// changing the file, supports slideshow, file/EXIF info, copy, save as, print, setting the desktop background, and
+/// full-screen mode. The next picture is decoded ahead, so stepping forward is instant.
 /// </summary>
 public sealed partial class ImageViewer : UserControl
 {
@@ -26,12 +30,14 @@ public sealed partial class ImageViewer : UserControl
     private FilePane? _source;
     private List<string> _pictures = [];
     private int _index;
-    private int _turns;
+    private PictureTransform _transform;
     private int _version;
-    private (string Path, int Turns, Task<LoadedImage> Image)? _ahead;
+    private (string Path, PictureTransform Transform, Task<LoadedImage> Image)? _ahead;
     private CancellationTokenSource? _aheadCts;
     private CancellationTokenSource? _cts;
+    private CancellationTokenSource? _infoCts;
     private bool _deleting;
+    private bool _busyAction;
     private bool _fit = true;
     private bool _panning;
     private Windows.Foundation.Point _panStart;
@@ -44,13 +50,28 @@ public sealed partial class ImageViewer : UserControl
     private long _fileBytes;
     private double _imageScale = 1;
     private readonly ViewResetState _viewReset = new();
+    private readonly DispatcherTimer _slideshowTimer = new() { Interval = TimeSpan.FromSeconds(4) };
+    private readonly DispatcherTimer _messageTimer = new() { Interval = TimeSpan.FromSeconds(3.5) };
+    private bool _slideshowActive;
 
     public ImageViewer()
     {
         InitializeComponent();
         Canvas.ManipulationMode = ManipulationModes.None;
         Canvas.PointerCaptureLost += (_, _) => EndPan();
-        Unloaded += (_, _) => CancelViewReset();
+        _slideshowTimer.Tick += SlideshowTimer_Tick;
+        _messageTimer.Tick += (_, _) =>
+        {
+            _messageTimer.Stop();
+            ViewerMessage.IsOpen = false;
+        };
+        Unloaded += (_, _) =>
+        {
+            StopSlideshow();
+            _messageTimer.Stop();
+            CancelViewReset();
+            CancelOnly(ref _infoCts);
+        };
     }
 
     internal void Attach(MainWindow owner) => _owner = owner;
@@ -58,10 +79,12 @@ public sealed partial class ImageViewer : UserControl
     internal void Open(IReadOnlyList<string> pictures, int index, FilePane source)
     {
         if (pictures.Count == 0) return;
+        StopSlideshow();
         _pictures = [.. pictures];
         _index = Math.Clamp(index, 0, _pictures.Count - 1);
-        _turns = 0;
+        _transform = PictureTransform.Identity;
         _source = source;
+        ViewerMessage.IsOpen = false;
         Visibility = Visibility.Visible;
         Root.UpdateLayout();
         Root.Focus(FocusState.Programmatic);
@@ -77,13 +100,17 @@ public sealed partial class ImageViewer : UserControl
 
     internal void Close()
     {
+        StopSlideshow();
+        _messageTimer.Stop();
+        ViewerMessage.IsOpen = false;
         EndPan();
         CancelViewReset();
         CancelOnly(ref _cts);
+        CancelOnly(ref _infoCts);
         CancelAhead();
         _version++;
         if (_owner.AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen) _owner.AppWindow.SetPresenter(AppWindowPresenterKind.Overlapped);
-        FullScreenGlyph.Glyph = "";
+        FullScreenGlyph.Glyph = "\uE740";
         Picture.Source = null;
         Visibility = Visibility.Collapsed;
         _owner.OnViewerClosed();
@@ -115,6 +142,17 @@ public sealed partial class ImageViewer : UserControl
         ProtectedCursorHelper.Set(Canvas, InputSystemCursorShape.Arrow);
     }
 
+    private void ShowNotice(string text, InfoBarSeverity severity)
+    {
+        ViewerMessage.Message = text;
+        ViewerMessage.Severity = severity;
+        ViewerMessage.IsOpen = true;
+        _messageTimer.Stop();
+        _messageTimer.Start();
+    }
+
+    private string? CurrentPath => _pictures.Count > 0 && _index >= 0 && _index < _pictures.Count ? _pictures[_index] : null;
+
     private async Task ShowCurrentAsync()
     {
         CancelViewReset();
@@ -138,6 +176,7 @@ public sealed partial class ImageViewer : UserControl
             PreviousButton.Visibility = _index > 0 ? Visibility.Visible : Visibility.Collapsed;
             NextButton.Visibility = _index < _pictures.Count - 1 ? Visibility.Visible : Visibility.Collapsed;
             ErrorText.Visibility = Visibility.Collapsed;
+            if (InfoPanel.Visibility == Visibility.Visible) _ = RefreshInfoPanelAsync(path);
             if (Core.CloudFiles.IsOnlineOnly(path))
             {
                 // The viewer never downloads a picture that lives only in the cloud; the user does that with "keep on this device".
@@ -154,7 +193,7 @@ public sealed partial class ImageViewer : UserControl
             {
                 CancellationTokenSource? adoptedAheadCts = null;
                 Task<LoadedImage> load;
-                if (_ahead is { } ahead && ahead.Path == path && ahead.Turns == _turns)
+                if (_ahead is { } ahead && ahead.Path == path && ahead.Transform == _transform)
                 {
                     load = ahead.Image;
                     adoptedAheadCts = _aheadCts;
@@ -164,7 +203,7 @@ public sealed partial class ImageViewer : UserControl
                 else
                 {
                     CancelAhead();
-                    load = ImageLoader.LoadAsync(path, DecodeLimit, cts.Token, _turns);
+                    load = ImageLoader.LoadAsync(path, DecodeLimit, cts.Token, _transform);
                 }
                 using CancellationTokenRegistration cancelAdopted = adoptedAheadCts is null
                     ? default
@@ -230,15 +269,15 @@ public sealed partial class ImageViewer : UserControl
         var aheadCts = new CancellationTokenSource();
         try
         {
-            // Stepping resets rotation to 0, so prefetch at 0 turns with a cancellable token and observed faults.
+            // Stepping resets rotation and flip to identity, so prefetch untransformed with a cancellable token and observed faults.
             _aheadCts = aheadCts;
-            Task<LoadedImage> task = ImageLoader.LoadAsync(next, DecodeLimit, aheadCts.Token, quarterTurns: 0);
+            Task<LoadedImage> task = ImageLoader.LoadAsync(next, DecodeLimit, aheadCts.Token, PictureTransform.Identity);
             _ = task.ContinueWith(t =>
             {
                 _ = t.Exception;
                 aheadCts.Dispose();
             }, CancellationToken.None, TaskContinuationOptions.None, TaskScheduler.Default);
-            _ahead = (next, 0, task);
+            _ahead = (next, PictureTransform.Identity, task);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -253,8 +292,139 @@ public sealed partial class ImageViewer : UserControl
         int target = Math.Clamp(_index + delta, 0, _pictures.Count - 1);
         if (target == _index) return;
         _index = target;
-        _turns = 0;
+        _transform = PictureTransform.Identity;
+        if (_slideshowActive)
+        {
+            _slideshowTimer.Stop();
+            _slideshowTimer.Start();
+        }
         _ = ShowCurrentAsync();
+    }
+
+    // ---------------------------------------------------------------- slideshow
+
+    private void ToggleSlideshow()
+    {
+        if (_slideshowActive) StopSlideshow();
+        else StartSlideshow();
+    }
+
+    private void StartSlideshow()
+    {
+        if (_pictures.Count <= 1 || Visibility != Visibility.Visible) return;
+        _slideshowActive = true;
+        SlideshowGlyph.Glyph = "\uE71A";
+        _slideshowTimer.Stop();
+        _slideshowTimer.Start();
+    }
+
+    private void StopSlideshow()
+    {
+        if (!_slideshowActive) return;
+        _slideshowActive = false;
+        SlideshowGlyph.Glyph = "\uE768";
+        _slideshowTimer.Stop();
+    }
+
+    private void SlideshowTimer_Tick(object? sender, object e)
+    {
+        if (!_slideshowActive || Visibility != Visibility.Visible || _pictures.Count <= 1)
+        {
+            StopSlideshow();
+            return;
+        }
+        for (int step = 1; step <= _pictures.Count; step++)
+        {
+            int next = (_index + step) % _pictures.Count;
+            if (!CloudFiles.IsOnlineOnly(_pictures[next]))
+            {
+                _index = next;
+                _transform = PictureTransform.Identity;
+                _ = ShowCurrentAsync();
+                return;
+            }
+        }
+        StopSlideshow();
+    }
+
+    // ---------------------------------------------------------------- file info panel
+
+    private void ToggleInfoPanel()
+    {
+        bool open = InfoPanel.Visibility != Visibility.Visible;
+        InfoPanel.Visibility = open ? Visibility.Visible : Visibility.Collapsed;
+        InfoToggleButton.IsChecked = open;
+        if (open && CurrentPath is { } path)
+        {
+            _ = RefreshInfoPanelAsync(path);
+        }
+        else
+        {
+            CancelOnly(ref _infoCts);
+        }
+    }
+
+    private async Task RefreshInfoPanelAsync(string path)
+    {
+        CancelOnly(ref _infoCts);
+        using var cts = new CancellationTokenSource();
+        _infoCts = cts;
+        InfoFields.Children.Clear();
+        if (CloudFiles.IsOnlineOnly(path))
+        {
+            AddInfoRow(Loc.T("DetailCloud"), Loc.T("CloudOnlineOnly"));
+            AddInfoRow(Loc.T("DetailFolder"), Path.GetDirectoryName(path) ?? "");
+            return;
+        }
+        try
+        {
+            ImageMetadata meta = await ImageLoader.LoadMetadataAsync(path, cts.Token);
+            if (cts.IsCancellationRequested || !string.Equals(CurrentPath, path, StringComparison.OrdinalIgnoreCase)) return;
+            InfoFields.Children.Clear();
+            AddInfoRow(Loc.T("Name"), meta.FileName);
+            if (meta.Width > 0 && meta.Height > 0) AddInfoRow(Loc.T("DetailDimensions"), $"{meta.Width} × {meta.Height}");
+            AddInfoRow(Loc.T("DetailSize"), SizeFormat.Format(meta.FileBytes));
+            if (meta.DateTaken is { } taken) AddInfoRow(Loc.T("DetailDateTaken"), taken.LocalDateTime.ToString("g", CultureInfo.CurrentCulture));
+            if (meta.Modified != DateTimeOffset.MinValue) AddInfoRow(Loc.T("DetailModified"), meta.Modified.LocalDateTime.ToString("g", CultureInfo.CurrentCulture));
+            if (meta.Created != DateTimeOffset.MinValue) AddInfoRow(Loc.T("DetailCreated"), meta.Created.LocalDateTime.ToString("g", CultureInfo.CurrentCulture));
+            if (!string.IsNullOrWhiteSpace(meta.Camera)) AddInfoRow(Loc.T("DetailCamera"), meta.Camera);
+            if (!string.IsNullOrWhiteSpace(meta.Exposure)) AddInfoRow(Loc.T("DetailExposure"), meta.Exposure);
+            if (!string.IsNullOrWhiteSpace(meta.ColorInfo)) AddInfoRow(Loc.T("DetailColorFormat"), meta.ColorInfo);
+            if (!string.IsNullOrWhiteSpace(meta.FolderPath)) AddInfoRow(Loc.T("DetailFolder"), meta.FolderPath);
+        }
+        catch (OperationCanceledException)
+        {
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            if (cts.IsCancellationRequested) return;
+            InfoFields.Children.Clear();
+            AddInfoRow(Loc.T("Name"), Path.GetFileName(path));
+            AddInfoRow(Loc.T("DetailFolder"), Path.GetDirectoryName(path) ?? "");
+        }
+        finally
+        {
+            if (ReferenceEquals(_infoCts, cts)) _infoCts = null;
+        }
+    }
+
+    private void AddInfoRow(string label, string value)
+    {
+        var group = new StackPanel { Spacing = 2 };
+        group.Children.Add(new TextBlock
+        {
+            Text = label,
+            FontSize = 11,
+            Style = (Style)Application.Current.Resources["TertiaryTextStyle"],
+        });
+        group.Children.Add(new TextBlock
+        {
+            Text = value,
+            FontSize = 13,
+            TextWrapping = TextWrapping.Wrap,
+            IsTextSelectionEnabled = true,
+        });
+        InfoFields.Children.Add(group);
     }
 
     // ---------------------------------------------------------------- zoom and pan
@@ -434,6 +604,243 @@ public sealed partial class ImageViewer : UserControl
         }
     }
 
+    private void Canvas_RightTapped(object sender, RightTappedRoutedEventArgs e)
+    {
+        if (CurrentPath is null) return;
+        e.Handled = true;
+        MenuFlyout menu = BuildActionsMenu(includeRotateAndDelete: true);
+        menu.ShowAt(Canvas, new FlyoutShowOptions { Position = e.GetPosition(Canvas) });
+    }
+
+    // ---------------------------------------------------------------- menus and actions
+
+    private MenuFlyout BuildWallpaperMenu()
+    {
+        var menu = new MenuFlyout();
+        bool available = CurrentPath is { } path && !CloudFiles.IsOnlineOnly(path);
+        menu.Items.Add(MenuItem("WallpaperCurrent", "\uE7F4", () => _ = SetWallpaperAsync(WallpaperStyle.Current), enabled: available));
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(MenuItem("WallpaperFill", null, () => _ = SetWallpaperAsync(WallpaperStyle.Fill), enabled: available));
+        menu.Items.Add(MenuItem("WallpaperFit", null, () => _ = SetWallpaperAsync(WallpaperStyle.Fit), enabled: available));
+        menu.Items.Add(MenuItem("WallpaperStretch", null, () => _ = SetWallpaperAsync(WallpaperStyle.Stretch), enabled: available));
+        menu.Items.Add(MenuItem("WallpaperTile", null, () => _ = SetWallpaperAsync(WallpaperStyle.Tile), enabled: available));
+        menu.Items.Add(MenuItem("WallpaperCenter", null, () => _ = SetWallpaperAsync(WallpaperStyle.Center), enabled: available));
+        menu.Items.Add(MenuItem("WallpaperSpan", null, () => _ = SetWallpaperAsync(WallpaperStyle.Span), enabled: available));
+        return menu;
+    }
+
+    private MenuFlyout BuildActionsMenu(bool includeRotateAndDelete)
+    {
+        var menu = new MenuFlyout();
+        bool available = CurrentPath is { } path && !CloudFiles.IsOnlineOnly(path);
+
+        menu.Items.Add(MenuItem("CopyImage", "\uE8C8", () => _ = CopyImageAsync(), "Ctrl+C", available));
+        menu.Items.Add(MenuItem("CopyFile", "\uE8C8", CopyFileToClipboard, "Ctrl+Shift+C"));
+        menu.Items.Add(MenuItem("CopyPath", "\uE62F", CopyCurrentPath));
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(MenuItem("SaveAs", "\uE792", () => _ = SaveAsAsync(), "Ctrl+S", available));
+        menu.Items.Add(MenuItem("Print", "\uE749", PrintCurrent, "Ctrl+P", available));
+        menu.Items.Add(new MenuFlyoutSeparator());
+
+        var wallpaperSub = new MenuFlyoutSubItem
+        {
+            Text = Loc.T("SetAsBackground"),
+            Icon = new FontIcon { Glyph = "\uE7F4" },
+            IsEnabled = available,
+        };
+        wallpaperSub.Items.Add(MenuItem("WallpaperCurrent", "\uE7F4", () => _ = SetWallpaperAsync(WallpaperStyle.Current), enabled: available));
+        wallpaperSub.Items.Add(new MenuFlyoutSeparator());
+        wallpaperSub.Items.Add(MenuItem("WallpaperFill", null, () => _ = SetWallpaperAsync(WallpaperStyle.Fill), enabled: available));
+        wallpaperSub.Items.Add(MenuItem("WallpaperFit", null, () => _ = SetWallpaperAsync(WallpaperStyle.Fit), enabled: available));
+        wallpaperSub.Items.Add(MenuItem("WallpaperStretch", null, () => _ = SetWallpaperAsync(WallpaperStyle.Stretch), enabled: available));
+        wallpaperSub.Items.Add(MenuItem("WallpaperTile", null, () => _ = SetWallpaperAsync(WallpaperStyle.Tile), enabled: available));
+        wallpaperSub.Items.Add(MenuItem("WallpaperCenter", null, () => _ = SetWallpaperAsync(WallpaperStyle.Center), enabled: available));
+        wallpaperSub.Items.Add(MenuItem("WallpaperSpan", null, () => _ = SetWallpaperAsync(WallpaperStyle.Span), enabled: available));
+        menu.Items.Add(wallpaperSub);
+
+        menu.Items.Add(MenuItem(_slideshowActive ? "SlideshowStop" : "SlideshowStart", _slideshowActive ? "\uE71A" : "\uE768", ToggleSlideshow, "F5", _pictures.Count > 1));
+
+        if (includeRotateAndDelete)
+        {
+            menu.Items.Add(new MenuFlyoutSeparator());
+            menu.Items.Add(MenuItem("RotateLeft", "\uE7AD", () => Rotate(-1), "Shift+R", available));
+            menu.Items.Add(MenuItem("RotateRight", "\uE7AD", () => Rotate(1), "R", available));
+            menu.Items.Add(MenuItem("FlipHorizontal", "\uE8AB", FlipHorizontal, "H", available));
+            menu.Items.Add(MenuItem("FlipVertical", "\uE8CB", FlipVertical, "V", available));
+        }
+
+        menu.Items.Add(new MenuFlyoutSeparator());
+        menu.Items.Add(MenuItem("FileInfoTitle", "\uE946", ToggleInfoPanel, "I"));
+        menu.Items.Add(MenuItem("OpenWith", "\uE8A7", OpenWithCurrent));
+        menu.Items.Add(MenuItem("OpenExternal", "\uE8A7", OpenExternalCurrent, "Enter"));
+        menu.Items.Add(MenuItem("Properties", "\uE946", ShowCurrentProperties, "Alt+Enter"));
+
+        if (includeRotateAndDelete)
+        {
+            menu.Items.Add(new MenuFlyoutSeparator());
+            menu.Items.Add(MenuItem("Delete", "\uE74D", () => _ = DeleteCurrentAsync(Native.IsKeyDown(0x10)), "Del"));
+        }
+
+        return menu;
+    }
+
+    private static MenuFlyoutItem MenuItem(string key, string? glyph, Action action, string? shortcut = null, bool enabled = true)
+    {
+        var item = new MenuFlyoutItem
+        {
+            Text = Loc.T(key),
+            IsEnabled = enabled,
+        };
+        if (glyph is not null) item.Icon = new FontIcon { Glyph = glyph };
+        if (shortcut is not null) item.KeyboardAcceleratorTextOverride = shortcut;
+        item.Click += (_, _) => action();
+        return item;
+    }
+
+    private async Task SetWallpaperAsync(WallpaperStyle style)
+    {
+        if (_busyAction || CurrentPath is not { } path) return;
+        if (CloudFiles.IsOnlineOnly(path))
+        {
+            ShowNotice(Loc.T("OnlineOnlyNote"), InfoBarSeverity.Warning);
+            return;
+        }
+        _busyAction = true;
+        try
+        {
+            await WallpaperService.SetDesktopBackgroundAsync(path, style, _transform, CancellationToken.None);
+            ShowNotice(Loc.T("WallpaperSetDone"), InfoBarSeverity.Success);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            ShowNotice(Loc.F("WallpaperSetFailed", ex.Message), InfoBarSeverity.Error);
+        }
+        finally
+        {
+            _busyAction = false;
+        }
+    }
+
+    private async Task CopyImageAsync()
+    {
+        if (_busyAction || CurrentPath is not { } path) return;
+        if (CloudFiles.IsOnlineOnly(path))
+        {
+            ShowNotice(Loc.T("OnlineOnlyNote"), InfoBarSeverity.Warning);
+            return;
+        }
+        _busyAction = true;
+        try
+        {
+            (byte[] dib, byte[] png) = await ImageLoader.RenderForClipboardAsync(path, _transform, CancellationToken.None);
+            if (ImageLoader.TrySetClipboardImage(_owner.Hwnd, dib, png))
+            {
+                ShowNotice(Loc.T("CopyImageDone"), InfoBarSeverity.Informational);
+            }
+            else
+            {
+                ShowNotice(Loc.T("ClipboardBusy"), InfoBarSeverity.Warning);
+            }
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            ShowNotice(Loc.F("CopyImageFailed", ex.Message), InfoBarSeverity.Error);
+        }
+        finally
+        {
+            _busyAction = false;
+        }
+    }
+
+    private void CopyFileToClipboard()
+    {
+        if (CurrentPath is not { } path) return;
+        if (!FileClipboard.Put(new[] { path }, cut: false, _owner.Hwnd))
+        {
+            ShowNotice(Loc.T("ClipboardBusy"), InfoBarSeverity.Warning);
+            return;
+        }
+        _owner.SetCutPaths([]);
+        ShowNotice(Loc.F("CopyDone", 1), InfoBarSeverity.Informational);
+    }
+
+    private void CopyCurrentPath()
+    {
+        if (CurrentPath is not { } path) return;
+        string logical = CompressedFolders.LogicalParsingName(path);
+        var package = new DataPackage();
+        package.SetText(logical.Contains(' ') ? $"\"{logical}\"" : logical);
+        Clipboard.SetContent(package);
+        ShowNotice(Loc.T("PathCopied"), InfoBarSeverity.Informational);
+    }
+
+    private async Task SaveAsAsync()
+    {
+        if (_busyAction || CurrentPath is not { } path || XamlRoot is null) return;
+        if (CloudFiles.IsOnlineOnly(path))
+        {
+            ShowNotice(Loc.T("OnlineOnlyNote"), InfoBarSeverity.Warning);
+            return;
+        }
+        _busyAction = true;
+        try
+        {
+            string suggested = WallpaperSupport.SuggestedSaveAsName(path);
+            var picker = new FileSavePicker(XamlRoot.ContentIslandEnvironment.AppWindowId)
+            {
+                SuggestedFileName = Path.GetFileNameWithoutExtension(suggested),
+                DefaultFileExtension = Path.GetExtension(suggested),
+            };
+            picker.FileTypeChoices.Add("PNG", [".png"]);
+            picker.FileTypeChoices.Add("JPEG", [".jpg", ".jpeg"]);
+            picker.FileTypeChoices.Add("BMP", [".bmp"]);
+            picker.FileTypeChoices.Add("TIFF", [".tif", ".tiff"]);
+
+            PickFileResult? picked = await picker.PickSaveFileAsync();
+            if (picked is null || string.IsNullOrWhiteSpace(picked.Path)) return;
+
+            await ImageLoader.SaveTransformedAsync(path, picked.Path, _transform, CancellationToken.None);
+            ShowNotice(Loc.F("SaveAsDone", Path.GetFileName(picked.Path)), InfoBarSeverity.Success);
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            ShowNotice(Loc.F("SaveAsFailed", ex.Message), InfoBarSeverity.Error);
+        }
+        finally
+        {
+            _busyAction = false;
+        }
+    }
+
+    private void PrintCurrent()
+    {
+        if (CurrentPath is not { } path) return;
+        if (CloudFiles.IsOnlineOnly(path))
+        {
+            ShowNotice(Loc.T("OnlineOnlyNote"), InfoBarSeverity.Warning);
+            return;
+        }
+        if (!ShellActions.Open(path, _owner.Hwnd, "print"))
+        {
+            ShowNotice(Loc.T("PrintFailed"), InfoBarSeverity.Warning);
+        }
+    }
+
+    private void OpenWithCurrent()
+    {
+        if (CurrentPath is { } path) ShellActions.OpenWith(path, _owner.Hwnd);
+    }
+
+    private void OpenExternalCurrent()
+    {
+        if (CurrentPath is { } path) ShellActions.Open(path, _owner.Hwnd);
+    }
+
+    private void ShowCurrentProperties()
+    {
+        if (CurrentPath is { } path) ShellActions.ShowProperties(new[] { path }, _owner.Hwnd);
+    }
+
     // ---------------------------------------------------------------- commands
 
     private void ZoomIn_Click(object sender, RoutedEventArgs e)
@@ -458,7 +865,21 @@ public sealed partial class ImageViewer : UserControl
 
     private void Rotate(int turns)
     {
-        _turns = (_turns + turns + 4) % 4;
+        _transform = _transform.Rotate(turns);
+        CancelAhead();
+        _ = ShowCurrentAsync();
+    }
+
+    private void FlipHorizontal()
+    {
+        _transform = _transform.ToggleFlipHorizontal();
+        CancelAhead();
+        _ = ShowCurrentAsync();
+    }
+
+    private void FlipVertical()
+    {
+        _transform = _transform.ToggleFlipVertical();
         CancelAhead();
         _ = ShowCurrentAsync();
     }
@@ -467,19 +888,38 @@ public sealed partial class ImageViewer : UserControl
 
     private void RotateRight_Click(object sender, RoutedEventArgs e) => Rotate(1);
 
+    private void FlipHorizontal_Click(object sender, RoutedEventArgs e) => FlipHorizontal();
+
+    private void FlipVertical_Click(object sender, RoutedEventArgs e) => FlipVertical();
+
+    private void Slideshow_Click(object sender, RoutedEventArgs e) => ToggleSlideshow();
+
+    private void WallpaperButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (CurrentPath is null) return;
+        BuildWallpaperMenu().ShowAt(WallpaperButton, new FlyoutShowOptions { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight });
+    }
+
+    private void InfoToggle_Click(object sender, RoutedEventArgs e) => ToggleInfoPanel();
+
+    private void More_Click(object sender, RoutedEventArgs e)
+    {
+        if (CurrentPath is null) return;
+        BuildActionsMenu(includeRotateAndDelete: false).ShowAt(MoreButton, new FlyoutShowOptions { Placement = FlyoutPlacementMode.BottomEdgeAlignedRight });
+    }
+
+    private void CopyPath_Click(object sender, RoutedEventArgs e) => CopyCurrentPath();
+
+    private void Properties_Click(object sender, RoutedEventArgs e) => ShowCurrentProperties();
+
     private void ToggleFullScreen()
     {
         bool full = _owner.AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen;
         _owner.AppWindow.SetPresenter(full ? AppWindowPresenterKind.Overlapped : AppWindowPresenterKind.FullScreen);
-        FullScreenGlyph.Glyph = full ? "" : "";
+        FullScreenGlyph.Glyph = full ? "\uE740" : "\uE73F";
     }
 
     private void FullScreen_Click(object sender, RoutedEventArgs e) => ToggleFullScreen();
-
-    private void OpenExternal_Click(object sender, RoutedEventArgs e)
-    {
-        if (_pictures.Count > 0) ShellActions.Open(_pictures[_index], _owner.Hwnd);
-    }
 
     private async void Delete_Click(object sender, RoutedEventArgs e) => await DeleteCurrentAsync(permanently: Native.IsKeyDown(0x10));
 
@@ -506,11 +946,12 @@ public sealed partial class ImageViewer : UserControl
                 Close();
                 return;
             }
+            if (_pictures.Count <= 1) StopSlideshow();
             if (removedAt < _index) _index--;
             else _index = Math.Min(_index, _pictures.Count - 1);
             if (wasCurrent)
             {
-                _turns = 0;
+                _transform = PictureTransform.Identity;
                 await ShowCurrentAsync();
             }
             else
@@ -542,17 +983,19 @@ public sealed partial class ImageViewer : UserControl
         for (var node = e.OriginalSource as DependencyObject; node is not null; node = VisualTreeHelper.GetParent(node))
         {
             if (node is ContentDialog) return;
+            if (node is TextBlock { SelectedText.Length: > 0 } && e.Key == VirtualKey.C && Native.IsKeyDown(0x11)) return;
             if (node is ButtonBase) buttonFocused = true;
         }
-        var command = ViewerKeyboard.Command(e.Key, Visibility == Visibility.Visible, buttonFocused, Native.IsKeyDown(0x11), Native.IsKeyDown(0x12));
+        bool shift = Native.IsKeyDown(0x10);
+        var command = ViewerKeyboard.Command(e.Key, Visibility == Visibility.Visible, buttonFocused, Native.IsKeyDown(0x11), Native.IsKeyDown(0x12), shift);
         if (command == ViewerCommand.None) return;
         // Mark handled before a delete dialog can yield or the covered list sees the key.
         e.Handled = true;
-        bool shift = Native.IsKeyDown(0x10);
         switch (command)
         {
             case ViewerCommand.Close:
-                if (_owner.AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen) ToggleFullScreen();
+                if (_slideshowActive) StopSlideshow();
+                else if (_owner.AppWindow.Presenter.Kind == AppWindowPresenterKind.FullScreen) ToggleFullScreen();
                 else Close();
                 break;
             case ViewerCommand.Previous:
@@ -582,6 +1025,33 @@ public sealed partial class ImageViewer : UserControl
             case ViewerCommand.Rotate:
                 Rotate(shift ? -1 : 1);
                 break;
+            case ViewerCommand.FlipHorizontal:
+                FlipHorizontal();
+                break;
+            case ViewerCommand.FlipVertical:
+                FlipVertical();
+                break;
+            case ViewerCommand.Slideshow:
+                ToggleSlideshow();
+                break;
+            case ViewerCommand.ToggleInfo:
+                ToggleInfoPanel();
+                break;
+            case ViewerCommand.CopyImage:
+                await CopyImageAsync();
+                break;
+            case ViewerCommand.CopyFile:
+                CopyFileToClipboard();
+                break;
+            case ViewerCommand.SaveAs:
+                await SaveAsAsync();
+                break;
+            case ViewerCommand.Print:
+                PrintCurrent();
+                break;
+            case ViewerCommand.Properties:
+                ShowCurrentProperties();
+                break;
             case ViewerCommand.FullScreen:
                 ToggleFullScreen();
                 break;
@@ -589,7 +1059,7 @@ public sealed partial class ImageViewer : UserControl
                 if (!e.KeyStatus.WasKeyDown) await DeleteCurrentAsync(shift);
                 break;
             case ViewerCommand.OpenExternal:
-                OpenExternal_Click(this, e);
+                OpenExternalCurrent();
                 break;
             default:
                 return;

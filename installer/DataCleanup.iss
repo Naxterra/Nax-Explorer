@@ -36,6 +36,7 @@ begin
   DeleteFile(Folder + '\crash.log');
   DeleteFile(Folder + '\handoff.txt');
   DeleteFile(Folder + '\shellwindow-trace.log');
+  DeleteFile(Folder + '\wallpaper.png');
   if RemoveAiData then
   begin
     // DelTree removes a directory link itself without following it to files outside the app's data folder.

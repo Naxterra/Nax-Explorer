@@ -37,6 +37,57 @@ internal static class TransitionTests
             Check.Equal(ViewerCommand.None, ViewerKeyboard.Command(VirtualKey.Tab, true));
         });
 
+        yield return ("viewer_photo_manager_shortcuts_map_cleanly_without_breaking_system_chords", "Photo Manager shortcuts (flip, slideshow, info, copy image/file, save as, print, properties) resolve cleanly while Ctrl+Alt chords stay unhandled.", () =>
+        {
+            Check.Equal(ViewerCommand.FlipHorizontal, ViewerKeyboard.Command(VirtualKey.H, true));
+            Check.Equal(ViewerCommand.FlipVertical, ViewerKeyboard.Command(VirtualKey.V, true));
+            Check.Equal(ViewerCommand.Slideshow, ViewerKeyboard.Command(VirtualKey.F5, true));
+            Check.Equal(ViewerCommand.ToggleInfo, ViewerKeyboard.Command(VirtualKey.I, true));
+            Check.Equal(ViewerCommand.CopyImage, ViewerKeyboard.Command(VirtualKey.C, true, control: true));
+            Check.Equal(ViewerCommand.CopyFile, ViewerKeyboard.Command(VirtualKey.C, true, control: true, shift: true));
+            Check.Equal(ViewerCommand.SaveAs, ViewerKeyboard.Command(VirtualKey.S, true, control: true));
+            Check.Equal(ViewerCommand.Print, ViewerKeyboard.Command(VirtualKey.P, true, control: true));
+            Check.Equal(ViewerCommand.Properties, ViewerKeyboard.Command(VirtualKey.Enter, true, alt: true));
+            Check.Equal(ViewerCommand.None, ViewerKeyboard.Command(VirtualKey.C, true, control: true, alt: true));
+            Check.Equal(ViewerCommand.None, ViewerKeyboard.Command(VirtualKey.S, true, control: true, alt: true));
+            Check.Equal(ViewerCommand.None, ViewerKeyboard.Command(VirtualKey.F5, false));
+        });
+
+        yield return ("picture_transform_group_operations_stay_canonical_and_reversible", "Rotations and horizontal or vertical flips compose accurately in screen space and always invert back to identity.", () =>
+        {
+            var id = PictureTransform.Identity;
+            Check.That(id.IsIdentity && !id.SwapsDimensions, "identity should not swap dimensions");
+            Check.Equal(id, id.Rotate(1).Rotate(-1));
+            Check.Equal(id, id.ToggleFlipHorizontal().ToggleFlipHorizontal());
+            Check.Equal(id, id.ToggleFlipVertical().ToggleFlipVertical());
+            // Rotating 90 CW then flipping horizontally in screen space equals flipping horizontally first then rotating 270 CW.
+            var rotThenFlipH = id.Rotate(1).ToggleFlipHorizontal();
+            Check.Equal(3, rotThenFlipH.QuarterTurns);
+            Check.That(rotThenFlipH.FlipHorizontal && rotThenFlipH.SwapsDimensions, "rotated flip H state mismatch");
+            // Flipping horizontally and vertically equals a 180-degree turn.
+            var flipBoth = id.ToggleFlipHorizontal().ToggleFlipVertical();
+            Check.Equal(2, flipBoth.QuarterTurns);
+            Check.That(!flipBoth.FlipHorizontal, "flip H + V should reduce to pure 180 rotation");
+        });
+
+        yield return ("wallpaper_support_transcodes_non_native_transformed_or_staged_pictures", "Direct JPG/PNG/BMP files on disk apply directly while HEIC/AVIF/WebP/RAW, turned/flipped views, and archive-staged files transcode to the local wallpaper cache.", () =>
+        {
+            Check.That(!WallpaperSupport.NeedsTranscode(@"C:\Photos\sky.jpg", PictureTransform.Identity), "plain jpg should not need transcode");
+            Check.That(!WallpaperSupport.NeedsTranscode(@"C:\Photos\sky.png", PictureTransform.Identity), "plain png should not need transcode");
+            Check.That(WallpaperSupport.NeedsTranscode(@"C:\Photos\sky.jpg", PictureTransform.Identity.Rotate(1)), "rotated jpg must transcode");
+            Check.That(WallpaperSupport.NeedsTranscode(@"C:\Photos\sky.jpg", PictureTransform.Identity.ToggleFlipHorizontal()), "flipped jpg must transcode");
+            Check.That(WallpaperSupport.NeedsTranscode(@"C:\Photos\sky.heic", PictureTransform.Identity), "heic must transcode");
+            Check.That(WallpaperSupport.NeedsTranscode(@"C:\Photos\sky.webp", PictureTransform.Identity), "webp must transcode");
+            Check.That(WallpaperSupport.NeedsTranscode(@"C:\Photos\sky.avif", PictureTransform.Identity), "avif must transcode");
+            Check.That(WallpaperSupport.NeedsTranscode(@"C:\Users\Demo\AppData\Local\Temp\Nax-Explorer\archive-open\123\sky.png", PictureTransform.Identity), "archive-staged picture must transcode");
+            Check.That(WallpaperSupport.NeedsTranscode(@"C:\Users\Demo\AppData\Local\Temp\Nax-Explorer\zip-open\123\sky.jpg", PictureTransform.Identity), "zip-staged picture must transcode");
+            Check.Equal(("10", "0"), WallpaperSupport.RegistryValues(WallpaperStyle.Fill));
+            Check.Equal(("0", "1"), WallpaperSupport.RegistryValues(WallpaperStyle.Tile));
+            Check.Equal(null, WallpaperSupport.RegistryValues(WallpaperStyle.Current));
+            Check.Equal("photo.png", WallpaperSupport.SuggestedSaveAsName(@"C:\Photos\photo.heic"));
+            Check.Equal("photo.jpg", WallpaperSupport.SuggestedSaveAsName(@"C:\Photos\photo.JPG"));
+        });
+
         yield return ("viewer_reopen_waits_for_observed_zoom_and_offsets", "Reopening after custom zoom or a hidden DPI change retries an ignored reset until the actual zoom and pan settle; a user zoom cancels the pending reset.", () =>
         {
             var reset = new ViewResetState();

@@ -601,6 +601,14 @@ internal static partial class Native
 
     public static bool IsPhysicalKeyDown(int virtualKey) => (GetAsyncKeyState(virtualKey) & 0x8000) != 0;
 
+    public const uint CF_DIB = 8;
+    public const uint SPI_SETDESKWALLPAPER = 0x0014;
+    public const uint SPIF_UPDATEINIFILE = 0x01;
+    public const uint SPIF_SENDCHANGE = 0x02;
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern bool SystemParametersInfoW(uint action, uint param, string? pvParam, uint winIni);
+
     [DllImport("user32.dll")]
     public static extern bool OpenClipboard(IntPtr owner);
 
