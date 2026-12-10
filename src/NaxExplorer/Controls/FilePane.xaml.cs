@@ -272,11 +272,12 @@ public sealed partial class FilePane : UserControl
 
     private PaneTab AddTab(string location, PaneSettings? defaults, bool select)
     {
+        (SortColumn sort, bool descending) = Settings.GetFolderSort(location);
         var tab = new PaneTab(location)
         {
             View = defaults?.View ?? _tab?.View ?? "details",
-            Sort = defaults?.Sort ?? _tab?.Sort ?? SortColumn.Name,
-            Descending = defaults?.Descending ?? _tab?.Descending ?? false,
+            Sort = sort,
+            Descending = descending,
         };
         var header = new TabViewItem
         {
@@ -370,6 +371,7 @@ public sealed partial class FilePane : UserControl
         if (tab.Search is not null) OpenSearchUi(run: true);
         else
         {
+            (tab.Sort, tab.Descending) = Settings.GetFolderSort(tab.Location);
             SearchBar.Visibility = Visibility.Collapsed;
             _ = LoadAsync();
         }
@@ -403,6 +405,7 @@ public sealed partial class FilePane : UserControl
         if (_tab.Search is not null) CloseSearchUi();
         if (record) _tab.History.Visit(location);
         _tab.Location = location;
+        (_tab.Sort, _tab.Descending) = Settings.GetFolderSort(location);
         _tab.Selection = select is null ? [] : [select];
         _filter = "";
         SearchBox.Text = "";
@@ -641,6 +644,8 @@ public sealed partial class FilePane : UserControl
                 tab.Location = resolvedLocation;
                 tab.History.ReplaceCurrent(resolvedLocation);
                 location = resolvedLocation;
+                (tab.Sort, tab.Descending) = Settings.GetFolderSort(resolvedLocation);
+                UpdateHeaders();
             }
             if (error is null)
             {
@@ -1059,9 +1064,25 @@ public sealed partial class FilePane : UserControl
         }
         _tab.Sort = column;
         _tab.Descending = descending;
+        if (Settings.SetFolderSort(_tab.Location, column, descending)) App.Instance!.SaveSettings();
         UpdateHeaders();
         IReadOnlyList<string> selection = SelectedPaths.ToList();
         ShowEntries(selection);
+        _owner.OnFolderSortChanged(this, _tab.Location, column, descending);
+    }
+
+    /// <summary>Updates this pane when another pane or window changed the remembered sort of the same folder.</summary>
+    internal void ApplyExternalSort(string location, SortColumn column, bool descending)
+    {
+        if (_closed || _tab is null || _tab.Search is not null) return;
+        string? currentKey = AppSettings.NormalizeFolderSortKey(_tab.Location);
+        string? changedKey = AppSettings.NormalizeFolderSortKey(location);
+        if (currentKey is null || !string.Equals(currentKey, changedKey, StringComparison.OrdinalIgnoreCase)) return;
+        if (_tab.Sort == column && _tab.Descending == descending) return;
+        _tab.Sort = column;
+        _tab.Descending = descending;
+        UpdateHeaders();
+        ShowEntries(SelectedPaths.ToList());
     }
 
     /// <summary>Puts search results back in the order they were found: by relevance for the smart search.</summary>
@@ -3547,6 +3568,7 @@ public sealed partial class FilePane : UserControl
     {
         if (_tab.Search is null) return;
         CloseSearchUi();
+        (_tab.Sort, _tab.Descending) = Settings.GetFolderSort(_tab.Location);
         await LoadAsync();
         FocusListSoon();
     }

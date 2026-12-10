@@ -20,6 +20,13 @@ public static class DataFolders
     public static string HandOff => Path.Combine(Root, "handoff.txt");
 }
 
+public sealed class FolderSort
+{
+    public SortColumn Sort { get; set; } = SortColumn.Name;
+
+    public bool Descending { get; set; }
+}
+
 public sealed class PaneSettings
 {
     public List<string> Tabs { get; set; } = [];
@@ -110,6 +117,9 @@ public sealed class AppSettings
 
     public PaneSettings Right { get; set; } = new();
 
+    /// <summary>Remembered sort column and direction per folder, keyed by normalized location.</summary>
+    public Dictionary<string, FolderSort> FolderSorts { get; set; } = new(StringComparer.OrdinalIgnoreCase);
+
     /// <summary>Folders pinned with an earlier version; they now belong to <see cref="QuickAccess"/>.</summary>
     public List<string> Pinned { get; set; } = [];
 
@@ -146,6 +156,7 @@ public sealed class AppSettings
                 settings.Right ??= new PaneSettings();
                 RepairPane(settings.Left);
                 RepairPane(settings.Right);
+                settings.FolderSorts = RepairFolderSorts(settings.FolderSorts);
                 settings.Pinned = UsableEntries(settings.Pinned);
                 settings.IndexedFolders = UsableEntries(settings.IndexedFolders);
                 if (settings.QuickAccess is not null) settings.QuickAccess = UsableEntries(settings.QuickAccess);
@@ -176,6 +187,108 @@ public sealed class AppSettings
         pane.Tabs = UsableEntries(pane.Tabs);
         pane.View = pane.View == "thumbnails" ? "thumbnails" : "details";
         if (!Enum.IsDefined(pane.Sort)) pane.Sort = SortColumn.Name;
+    }
+
+    /// <summary>Maximum number of per-folder sort overrides kept in settings.json.</summary>
+    public const int MaxFolderSorts = 500;
+
+    /// <summary>Returns the canonical lookup key for a folder's sort preference, or null when sorting is not remembered for this place.</summary>
+    public static string? NormalizeFolderSortKey(string? location)
+    {
+        if (string.IsNullOrWhiteSpace(location)) return null;
+        string logical = CompressedFolders.LogicalLocation(location).Trim();
+        if (logical.Length == 0 || PathTools.IsThisPc(logical)) return null;
+        if (logical.Length == 2 && char.IsAsciiLetter(logical[0]) && logical[1] == ':') return char.ToUpperInvariant(logical[0]) + ":\\";
+        if (logical.Length > 3 && (logical.EndsWith('\\') || logical.EndsWith('/'))) return logical.TrimEnd('\\', '/');
+        return logical;
+    }
+
+    private static Dictionary<string, FolderSort> RepairFolderSorts(Dictionary<string, FolderSort>? raw)
+    {
+        var result = new Dictionary<string, FolderSort>(StringComparer.OrdinalIgnoreCase);
+        if (raw is null || raw.Count == 0) return result;
+        foreach ((string key, FolderSort? value) in raw)
+        {
+            if (value is null || !Enum.IsDefined(value.Sort)) continue;
+            string? normalized = NormalizeFolderSortKey(key);
+            if (normalized is null) continue;
+            if (value.Sort == SortColumn.Name && !value.Descending)
+            {
+                if (result.ContainsKey(normalized)) result = WithoutKey(result, normalized);
+                continue;
+            }
+            if (result.ContainsKey(normalized)) result = WithoutKey(result, normalized);
+            result[normalized] = new FolderSort { Sort = value.Sort, Descending = value.Descending };
+        }
+        return TrimFolderSorts(result);
+    }
+
+    private static Dictionary<string, FolderSort> WithoutKey(Dictionary<string, FolderSort> sorts, string keyToRemove)
+    {
+        var copy = new Dictionary<string, FolderSort>(sorts.Count, StringComparer.OrdinalIgnoreCase);
+        foreach ((string key, FolderSort value) in sorts)
+        {
+            if (!StringComparer.OrdinalIgnoreCase.Equals(key, keyToRemove)) copy[key] = value;
+        }
+        return copy;
+    }
+
+    private static Dictionary<string, FolderSort> TrimFolderSorts(Dictionary<string, FolderSort> sorts)
+    {
+        if (sorts.Count <= MaxFolderSorts) return sorts;
+        int skip = sorts.Count - MaxFolderSorts;
+        var trimmed = new Dictionary<string, FolderSort>(MaxFolderSorts, StringComparer.OrdinalIgnoreCase);
+        foreach ((string key, FolderSort value) in sorts)
+        {
+            if (skip-- > 0) continue;
+            trimmed[key] = value;
+        }
+        return trimmed;
+    }
+
+    /// <summary>Returns the remembered sort column and direction for <paramref name="location"/>, or Name ascending by default.</summary>
+    public (SortColumn Sort, bool Descending) GetFolderSort(string? location)
+    {
+        string? key = NormalizeFolderSortKey(location);
+        if (key is null) return (SortColumn.Name, false);
+        lock (SaveGate)
+        {
+            if (FolderSorts is null) return (SortColumn.Name, false);
+            if (!ReferenceEquals(FolderSorts.Comparer, StringComparer.OrdinalIgnoreCase))
+                FolderSorts = RepairFolderSorts(FolderSorts);
+            if (FolderSorts.TryGetValue(key, out FolderSort? saved) && saved is not null && Enum.IsDefined(saved.Sort))
+                return (saved.Sort, saved.Descending);
+            return (SortColumn.Name, false);
+        }
+    }
+
+    /// <summary>Remembers the sort column and direction for <paramref name="location"/>; returning to Name ascending clears the override.</summary>
+    public bool SetFolderSort(string? location, SortColumn sort, bool descending)
+    {
+        if (!Enum.IsDefined(sort)) return false;
+        string? key = NormalizeFolderSortKey(location);
+        if (key is null) return false;
+        lock (SaveGate)
+        {
+            FolderSorts = ReferenceEquals(FolderSorts?.Comparer, StringComparer.OrdinalIgnoreCase)
+                ? FolderSorts
+                : RepairFolderSorts(FolderSorts);
+            if (sort == SortColumn.Name && !descending)
+            {
+                if (!FolderSorts.ContainsKey(key)) return false;
+                FolderSorts = WithoutKey(FolderSorts, key);
+                return true;
+            }
+            if (FolderSorts.TryGetValue(key, out FolderSort? existing) && existing is not null && existing.Sort == sort && existing.Descending == descending)
+            {
+                return false;
+            }
+            // Rebuild without the existing key so recently configured folders stay at the end when trimming.
+            if (FolderSorts.ContainsKey(key)) FolderSorts = WithoutKey(FolderSorts, key);
+            FolderSorts[key] = new FolderSort { Sort = sort, Descending = descending };
+            FolderSorts = TrimFolderSorts(FolderSorts);
+            return true;
+        }
     }
 
     /// <summary>The value of a start setting that opens the user's home folder.</summary>

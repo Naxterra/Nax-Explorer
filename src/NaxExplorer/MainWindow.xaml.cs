@@ -477,6 +477,15 @@ public sealed partial class MainWindow : Window
         Preview.StopBackgroundWork();
     }
 
+    internal void OnFolderSortChanged(FilePane source, string location, SortColumn column, bool descending) =>
+        App.Instance?.SyncFolderSort(source, location, column, descending);
+
+    internal void ApplyExternalSort(FilePane source, string location, SortColumn column, bool descending)
+    {
+        if (LeftPane != source) LeftPane.ApplyExternalSort(location, column, descending);
+        if (RightPane != source) RightPane.ApplyExternalSort(location, column, descending);
+    }
+
     private void UpdateTitle()
     {
         string location = _active.Location;

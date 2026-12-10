@@ -217,6 +217,13 @@ public partial class App : Application
         return window?.HandleHookedKey(virtualKey) ?? false;
     }
 
+    /// <summary>Notifies other panes and windows when the user changes a folder's remembered sort order.</summary>
+    internal void SyncFolderSort(Controls.FilePane source, string location, Core.SortColumn column, bool descending)
+    {
+        foreach (MainWindow window in _windows.ToList())
+            window.ApplyExternalSort(source, location, column, descending);
+    }
+
     /// <summary>Saves the settings; a failure is logged and never stops the app.</summary>
     internal void SaveSettings()
     {

@@ -880,6 +880,56 @@ internal static class CoreTests
             Check.Equal("system", settings.Theme);
         });
 
+        yield return ("folder_sort_is_remembered_per_folder_across_restarts", "Each folder keeps its own sort column and direction across saves, ignoring case and trailing slashes, while default Name ascending clears the override and This PC is not stored.", () =>
+        {
+            string folder = Fixtures.TempFolder("folder-sorts");
+            string path = Path.Combine(folder, "settings.json");
+            var settings = new AppSettings();
+            Check.Equal((SortColumn.Name, false), settings.GetFolderSort(@"C:\Users\Nax\Downloads"));
+            Check.That(settings.SetFolderSort(@"C:\Users\Nax\Downloads\", SortColumn.Modified, descending: true), "Downloads sort should record a change");
+            Check.That(settings.SetFolderSort(@"D:\Photos", SortColumn.Size, descending: false), "Photos sort should record a change");
+            Check.That(!settings.SetFolderSort(PathTools.ThisPc, SortColumn.Modified, descending: true), "This PC should never store a sort override");
+            settings.Save(path);
+
+            AppSettings loaded = AppSettings.Load(path);
+            Check.Equal((SortColumn.Modified, true), loaded.GetFolderSort(@"c:\users\nax\downloads"));
+            Check.Equal((SortColumn.Size, false), loaded.GetFolderSort(@"d:\photos\"));
+            Check.Equal((SortColumn.Name, false), loaded.GetFolderSort(@"C:\Users\Nax\Documents"));
+            Check.Equal((SortColumn.Name, false), loaded.GetFolderSort(PathTools.ThisPc));
+
+            Check.That(loaded.SetFolderSort(@"C:\Users\Nax\Downloads", SortColumn.Name, descending: false), "resetting to Name ascending should clear the override");
+            loaded.Save(path);
+            AppSettings reloaded = AppSettings.Load(path);
+            Check.Equal((SortColumn.Name, false), reloaded.GetFolderSort(@"C:\Users\Nax\Downloads"));
+            Check.Equal(1, reloaded.FolderSorts.Count, "only Photos override should remain");
+        });
+
+        yield return ("folder_sort_repairs_invalid_entries_and_caps_count", "Damaged or duplicate per-folder sort entries are cleaned on load, and the stored table stays bounded to MaxFolderSorts most recent folders.", () =>
+        {
+            string folder = Fixtures.TempFolder("folder-sorts-repair");
+            string path = Fixtures.Write(folder, "settings.json", """
+                {
+                  "FolderSorts": {
+                    "": { "Sort": "Modified", "Descending": true },
+                    "::ThisPC": { "Sort": "Modified", "Descending": true },
+                    "C:\\Bad": { "Sort": 999, "Descending": true },
+                    "C:\\Default": { "Sort": "Name", "Descending": false },
+                    "C:\\Work\\": { "Sort": "Modified", "Descending": true },
+                    "c:\\work": { "Sort": "Type", "Descending": false }
+                  }
+                }
+                """);
+            AppSettings loaded = AppSettings.Load(path);
+            Check.Equal(1, loaded.FolderSorts.Count, "only one normalized valid non-default entry should remain");
+            Check.Equal((SortColumn.Type, false), loaded.GetFolderSort(@"C:\Work"));
+
+            for (int i = 0; i < AppSettings.MaxFolderSorts + 25; i++)
+                loaded.SetFolderSort($@"C:\Folder{i}", SortColumn.Modified, descending: true);
+            Check.Equal(AppSettings.MaxFolderSorts, loaded.FolderSorts.Count, "stored folder sorts must not exceed cap");
+            Check.Equal((SortColumn.Name, false), loaded.GetFolderSort(@"C:\Folder0"), "oldest folder should have been evicted");
+            Check.Equal((SortColumn.Modified, true), loaded.GetFolderSort($@"C:\Folder{AppSettings.MaxFolderSorts + 24}"), "newest folder should be kept");
+        });
+
         yield return ("reading_a_file_never_blocks_other_programs", "While the app reads a file, other programs can still write to it and delete it.", () =>
         {
             string folder = Fixtures.TempFolder("share");
