@@ -231,11 +231,24 @@ internal static class IntegrationAndArchiveTests
                        Größe: 10
                     Geändert: 2026-12-05 22:06:57,343410600
                    Attribute: ..A....
+
+                        Name: QO
+                         Art: Service
+                       Größe: 58
+                   Attribute: .B
+
+                        Name: Service
+                         Art: Datei
+                       Größe: 7
+                    Geändert: 2026-12-05 22:06:57,343410600
+                   Attribute: ..A....
                 """;
             List<ArchiveItem> parsedRar = ArchiveBrowser.ParseUnRarTechnicalOutput(sampleUnRar);
-            Check.Equal(2, parsedRar.Count);
+            Check.Equal(3, parsedRar.Count);
+            Check.That(!parsedRar.Any(i => string.Equals(i.RelativePath, "QO", StringComparison.OrdinalIgnoreCase)), "RAR5 Quick Open service block QO must be filtered out");
+            Check.That(parsedRar.Any(i => string.Equals(i.RelativePath, "Service", StringComparison.OrdinalIgnoreCase) && i.Size == 7), "regular file named Service must still be listed");
             List<FileEntry> rootEntries = ArchiveBrowser.BuildDirectoryEntries(@"C:\Downloads\game.rar", "", parsedRar);
-            Check.Equal(2, rootEntries.Count);
+            Check.Equal(3, rootEntries.Count);
             Check.That(rootEntries.Any(e => e.Kind == EntryKind.Folder && e.Name == "sub"), "implicit folder sub should be synthesized");
             Check.That(rootEntries.Any(e => e.Kind == EntryKind.File && e.Name == "root.txt" && e.Size == 10), "root file should match");
 

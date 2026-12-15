@@ -457,16 +457,27 @@ public static partial class ArchiveBrowser
         long size = 0;
         bool hasSize = false;
         bool isDir = false;
+        bool isService = false;
         DateTime modified = DateTime.MinValue;
 
         void Flush()
         {
-            if (string.IsNullOrWhiteSpace(name)) return;
+            if (string.IsNullOrWhiteSpace(name) || isService)
+            {
+                name = null;
+                size = 0;
+                hasSize = false;
+                isDir = false;
+                isService = false;
+                modified = DateTime.MinValue;
+                return;
+            }
             items.Add(new ArchiveItem(NormalizeInner(name), isDir, isDir ? 0 : size, modified));
             name = null;
             size = 0;
             hasSize = false;
             isDir = false;
+            isService = false;
             modified = DateTime.MinValue;
         }
 
@@ -492,6 +503,12 @@ public static partial class ArchiveBrowser
             }
             if (name is null) continue;
 
+            // Skip RAR5 internal service records (Quick Open "QO", recovery records "RR", comments "CMT", etc.).
+            if (string.Equals(value, "Service", StringComparison.OrdinalIgnoreCase))
+            {
+                isService = true;
+                continue;
+            }
             if (key.StartsWith("Attrib", StringComparison.OrdinalIgnoreCase))
             {
                 if (value.Contains('D') || value.StartsWith('d')) isDir = true;
