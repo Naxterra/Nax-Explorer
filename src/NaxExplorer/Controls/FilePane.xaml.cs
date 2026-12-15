@@ -1976,18 +1976,22 @@ public sealed partial class FilePane : UserControl
 
     private async Task OpenArchiveEntryAsync(FileItem item)
     {
-        LoadingBar.Visibility = Visibility.Visible;
         try
         {
             ArchiveEngineAvailability detected = ArchiveEngine.Detect(Settings.SevenZipPath, Settings.WinRarPath);
             ArchiveEngineKind active = ArchiveEngine.ResolveActive(Settings, detected);
-            ArchiveOperationResult stagedResult = await ArchiveBrowser.StageEntryForOpenAsync(item.Entry.FullPath, active, detected);
-            if (_closed) return;
-            if (!stagedResult.Succeeded || string.IsNullOrEmpty(stagedResult.OutputPath))
-            {
-                _owner.ShowMessage(stagedResult.ErrorMessage ?? Loc.F("OpenFailed", item.Entry.Name), InfoBarSeverity.Error);
-                return;
-            }
+            string title = Loc.F("ExtractingItemTitle", item.Entry.Name);
+            ArchiveOperationResult? stagedResult = await _owner.RunArchiveOperationAsync<ArchiveOperationResult>(
+                title,
+                async (progress, token) =>
+                {
+                    ArchiveOperationResult res = await ArchiveBrowser.StageEntryForOpenAsync(item.Entry.FullPath, active, detected, token: token, progress: progress);
+                    return res.Succeeded && !string.IsNullOrEmpty(res.OutputPath)
+                        ? (res, null)
+                        : (null, res.ErrorMessage ?? Loc.F("OpenFailed", item.Entry.Name));
+                },
+                delayCard: true);
+            if (_closed || stagedResult is null || string.IsNullOrEmpty(stagedResult.OutputPath)) return;
             string staged = stagedResult.OutputPath;
             if (CompressedFolders.IsZip(staged))
             {
@@ -2011,10 +2015,6 @@ public sealed partial class FilePane : UserControl
         {
             CrashLog.Write(ex);
             if (!_closed) _owner.ShowMessage(Loc.F("OpenFailed", item.Entry.Name), InfoBarSeverity.Error);
-        }
-        finally
-        {
-            if (!_closed && _loadCts is null) LoadingBar.Visibility = Visibility.Collapsed;
         }
     }
 
@@ -2864,23 +2864,37 @@ public sealed partial class FilePane : UserControl
         await ExtractArchiveEntriesAsync(paths, target);
     }
 
+    private static string ArchiveEntryDisplayName(string entryPath)
+    {
+        if (ArchiveBrowser.TrySplit(entryPath, out string archivePath, out string innerPath))
+        {
+            string target = innerPath.Length > 0 ? innerPath : archivePath;
+            string leaf = Path.GetFileName(target.TrimEnd('\\', '/'));
+            if (!string.IsNullOrWhiteSpace(leaf)) return leaf;
+        }
+        return Path.GetFileName(entryPath.TrimEnd('\\', '/'));
+    }
+
     private async Task ExtractArchiveEntriesAsync(IReadOnlyList<string> entryPaths, string destination)
     {
         string? stageDirectory = null;
-        LoadingBar.Visibility = Visibility.Visible;
         try
         {
             ArchiveEngineAvailability detected = ArchiveEngine.Detect(Settings.SevenZipPath, Settings.WinRarPath);
             ArchiveEngineKind active = ArchiveEngine.ResolveActive(Settings, detected);
-            StagedArchiveTransfer staged = await ArchiveBrowser.StageEntriesForTransferAsync(entryPaths, active, detected);
-            stageDirectory = staged.StageDirectory;
-            if (_closed) return;
-            if (!staged.Succeeded || staged.ItemPaths.Count == 0)
-            {
-                _owner.ShowMessage(staged.ErrorMessage ?? Loc.T("ArchiveOperationFailed"), InfoBarSeverity.Error);
-                return;
-            }
-            if (!_closed && _loadCts is null) LoadingBar.Visibility = Visibility.Collapsed;
+            string what = entryPaths.Count == 1 ? ArchiveEntryDisplayName(entryPaths[0]) : Loc.F("ItemCount", entryPaths.Count);
+            string title = Loc.F("ExtractingTitle", what, PlaceName(destination));
+            StagedArchiveTransfer? staged = await _owner.RunArchiveOperationAsync<StagedArchiveTransfer>(
+                title,
+                async (progress, token) =>
+                {
+                    StagedArchiveTransfer res = await ArchiveBrowser.StageEntriesForTransferAsync(entryPaths, active, detected, token: token, progress: progress);
+                    stageDirectory = res.StageDirectory;
+                    return res.Succeeded && res.ItemPaths.Count > 0
+                        ? (res, null)
+                        : (null, res.ErrorMessage ?? Loc.T("ArchiveOperationFailed"));
+                });
+            if (_closed || staged is null) return;
             // Route staged files through CheckedTransfer (in-process IFileOperation) so conflict confirmation and UAC
             // elevation for protected folders like Program Files work identically to normal copies, while keeping
             // stageDirectory alive until the transfer finishes.
@@ -2895,7 +2909,6 @@ public sealed partial class FilePane : UserControl
         {
             if (stageDirectory is not null)
                 _ = Task.Run(() => ArchiveBrowser.CleanupStageDirectory(stageDirectory));
-            if (!_closed && _loadCts is null) LoadingBar.Visibility = Visibility.Collapsed;
         }
     }
 
@@ -2903,13 +2916,17 @@ public sealed partial class FilePane : UserControl
     {
         try
         {
-            ArchiveOperationResult result = await ArchiveEngine.ExtractAsync(archivePath, destination, kind, detected);
-            if (_closed) return;
-            if (!result.Succeeded)
-            {
-                _owner.ShowMessage(result.ErrorMessage ?? Loc.T("ArchiveOperationFailed"), InfoBarSeverity.Error);
-                return;
-            }
+            string title = Loc.F("ExtractingTitle", Path.GetFileName(archivePath), PlaceName(destination));
+            ArchiveOperationResult? result = await _owner.RunArchiveOperationAsync<ArchiveOperationResult>(
+                title,
+                async (progress, token) =>
+                {
+                    ArchiveOperationResult res = await ArchiveEngine.ExtractAsync(archivePath, destination, kind, detected, token, progress);
+                    return res.Succeeded
+                        ? (res, null)
+                        : (null, res.ErrorMessage ?? Loc.T("ArchiveOperationFailed"));
+                });
+            if (_closed || result is null) return;
             _owner.RefreshPanesShowing(destination);
             if (Path.GetDirectoryName(destination.TrimEnd('\\', '/')) is { } parent) _owner.RefreshPanesShowing(parent);
         }
@@ -2924,13 +2941,18 @@ public sealed partial class FilePane : UserControl
     {
         try
         {
-            ArchiveOperationResult result = await ArchiveEngine.CompressAsync(sources, destinationDir, baseName, extension, kind, detected);
-            if (_closed) return;
-            if (!result.Succeeded)
-            {
-                _owner.ShowMessage(result.ErrorMessage ?? Loc.T("ArchiveOperationFailed"), InfoBarSeverity.Error);
-                return;
-            }
+            string ext = string.IsNullOrEmpty(extension) ? "" : (extension.StartsWith('.') ? extension : "." + extension);
+            string title = Loc.F("CompressingTitle", baseName + ext);
+            ArchiveOperationResult? result = await _owner.RunArchiveOperationAsync<ArchiveOperationResult>(
+                title,
+                async (progress, token) =>
+                {
+                    ArchiveOperationResult res = await ArchiveEngine.CompressAsync(sources, destinationDir, baseName, extension, kind, detected, token, progress);
+                    return res.Succeeded
+                        ? (res, null)
+                        : (null, res.ErrorMessage ?? Loc.T("ArchiveOperationFailed"));
+                });
+            if (_closed || result is null) return;
             _owner.RefreshPanesShowing(destinationDir);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)

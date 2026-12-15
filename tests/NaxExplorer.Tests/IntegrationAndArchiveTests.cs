@@ -338,5 +338,115 @@ internal static class IntegrationAndArchiveTests
             StagedArchiveTransfer rejected = ArchiveBrowser.StageEntriesForTransferAsync([badLoc], ArchiveEngineKind.WinRar, detected, stageRoot).GetAwaiter().GetResult();
             Check.That(!rejected.Succeeded, "traversal inner path must be rejected");
         });
+
+        yield return ("archive_progress_parser_reads_unrar_rar_and_seven_zip_progress_without_misreading_filenames",
+            "ArchiveProgressParser extracts percentages and filenames from chunked UnRAR, Rar, and 7-Zip -bsp1 output without mistaking percent signs inside filenames for progress.", () =>
+        {
+            var events = new List<ArchiveProgress>();
+            var parser = new ArchiveProgressParser(events.Add);
+
+            string unrarStream =
+                "UNRAR 7.30 x64 Freeware\r\n" +
+                "Entpacke aus C:\\Downloads\\movie.rar\r\n" +
+                "Entpacke    C:\\Out\\clip 100% cut.mkv     \b\b\b\b 41%\b\b\b\b 85%\b\b\b\b100%\b\b\b\b\b  OK \r\n";
+            for (int i = 0; i < unrarStream.Length; i += 3)
+                parser.Feed(unrarStream.AsSpan(i, Math.Min(3, unrarStream.Length - i)));
+            parser.Complete();
+
+            Check.Equal(3, events.Count);
+            Check.That(Math.Abs(events[0].Share - 0.41) < 0.001 && events[0].CurrentItem == "clip 100% cut.mkv", $"unexpected first event: {events[0]}");
+            Check.That(Math.Abs(events[1].Share - 0.85) < 0.001 && events[1].CurrentItem == "clip 100% cut.mkv", $"unexpected second event: {events[1]}");
+            Check.That(Math.Abs(events[2].Share - 1.00) < 0.001 && events[2].CurrentItem == "clip 100% cut.mkv", $"unexpected third event: {events[2]}");
+
+            events.Clear();
+            var sevenZipParser = new ArchiveProgressParser(events.Add);
+            string sevenZipStream = "  25% - sub\\alpha.bin\r  75% 2 - sub\\beta.bin\r\b\b\b  12% - clip 100% cut.mkv\b\b\b  40% + clip 100% cut.mkv\b\b\b";
+            sevenZipParser.Feed(sevenZipStream.AsSpan());
+            sevenZipParser.Complete();
+
+            Check.That(events.Any(e => Math.Abs(e.Share - 0.25) < 0.001 && e.CurrentItem == "alpha.bin"), "expected 25% alpha.bin");
+            Check.That(events.Any(e => Math.Abs(e.Share - 0.75) < 0.001 && e.CurrentItem == "beta.bin"), "expected 75% beta.bin");
+            Check.That(events.Any(e => Math.Abs(e.Share - 0.12) < 0.001 && e.CurrentItem == "clip 100% cut.mkv"), "expected 12% clip 100% cut.mkv");
+            Check.That(events.Any(e => Math.Abs(e.Share - 0.40) < 0.001 && e.CurrentItem == "clip 100% cut.mkv"), "expected 40% clip 100% cut.mkv");
+            Check.That(!events.Any(e => e.Share >= 0.99), "percent sign inside 7-Zip filename must not trigger 100% progress");
+        });
+
+        yield return ("archive_engine_builtin_zip_reports_byte_progress_for_compress_and_extract",
+            "Built-in ZIP compression and extraction report progressive completion shares and item names through IProgress.", () =>
+        {
+            string dir = Fixtures.TempFolder("archive-zip-progress");
+            string fileA = Path.Combine(dir, "alpha.bin");
+            string fileB = Path.Combine(dir, "beta.bin");
+            byte[] payload = new byte[200_000];
+            new Random(7).NextBytes(payload);
+            File.WriteAllBytes(fileA, payload);
+            File.WriteAllBytes(fileB, payload);
+
+            var compressEvents = new List<ArchiveProgress>();
+            IProgress<ArchiveProgress> compressProgress = new SyncProgress<ArchiveProgress>(compressEvents.Add);
+            var compressed = ArchiveEngine.CompressAsync([fileA, fileB], dir, "bundle", ".zip", ArchiveEngineKind.Windows, new(null, null), default, compressProgress).GetAwaiter().GetResult();
+            Check.That(compressed.Succeeded, compressed.ErrorMessage ?? "zip compress failed");
+            Check.That(compressEvents.Any(e => e.CurrentItem == "alpha.bin"), "expected alpha.bin in compress progress");
+            Check.That(compressEvents.Any(e => e.CurrentItem == "beta.bin"), "expected beta.bin in compress progress");
+            Check.That(compressEvents.Last().Share >= 0.99, $"expected compress progress to reach 100%, got {compressEvents.Last().Share}");
+
+            string outDir = Path.Combine(dir, "out");
+            var extractEvents = new List<ArchiveProgress>();
+            IProgress<ArchiveProgress> extractProgress = new SyncProgress<ArchiveProgress>(extractEvents.Add);
+            var extracted = ArchiveEngine.ExtractAsync(compressed.OutputPath!, outDir, ArchiveEngineKind.Windows, new(null, null), default, extractProgress).GetAwaiter().GetResult();
+            Check.That(extracted.Succeeded, extracted.ErrorMessage ?? "zip extract failed");
+            Check.That(extractEvents.Any(e => e.CurrentItem == "alpha.bin"), "expected alpha.bin in extract progress");
+            Check.That(extractEvents.Any(e => e.CurrentItem == "beta.bin"), "expected beta.bin in extract progress");
+            Check.That(extractEvents.Last().Share >= 0.99, $"expected extract progress to reach 100%, got {extractEvents.Last().Share}");
+            Check.Equal(payload.Length, (int)new FileInfo(Path.Combine(outDir, "alpha.bin")).Length);
+        });
+
+        yield return ("archive_engine_and_browser_report_live_winrar_progress_when_installed",
+            "When WinRAR, Rar.exe, and UnRAR.exe are installed, compressing, extracting, and staging a .rar archive emit live percentage and filename progress updates.", () =>
+        {
+            ArchiveEngineAvailability detected = ArchiveEngine.Detect();
+            if (!detected.HasWinRar || ArchiveBrowser.FindUnRar(detected.WinRarExecutable) is null || ArchiveEngine.FindRar(detected.WinRarExecutable) is null)
+                throw new SkipException("WinRAR / Rar.exe / UnRAR.exe is not installed on this machine.");
+
+            string dir = Fixtures.TempFolder("archive-winrar-progress");
+            string fileA = Path.Combine(dir, "partA.bin");
+            string fileB = Path.Combine(dir, "partB.bin");
+            byte[] data = new byte[2 * 1024 * 1024];
+            new Random(99).NextBytes(data);
+            File.WriteAllBytes(fileA, data);
+            File.WriteAllBytes(fileB, data);
+
+            var compressEvents = new List<ArchiveProgress>();
+            var compressed = ArchiveEngine.CompressAsync([fileA, fileB], dir, "stream", ".rar", ArchiveEngineKind.WinRar, detected, default, new SyncProgress<ArchiveProgress>(compressEvents.Add)).GetAwaiter().GetResult();
+            Check.That(compressed.Succeeded, compressed.ErrorMessage ?? "rar compress failed");
+            Check.That(compressEvents.Any(e => e.Share > 0 && !string.IsNullOrEmpty(e.CurrentItem)), "expected live Rar.exe progress events");
+            Check.That(compressEvents.Any(e => e.Share >= 0.99), "expected Rar.exe progress to reach 100%");
+
+            string outDir = Path.Combine(dir, "out");
+            var extractEvents = new List<ArchiveProgress>();
+            var extracted = ArchiveEngine.ExtractAsync(compressed.OutputPath!, outDir, ArchiveEngineKind.WinRar, detected, default, new SyncProgress<ArchiveProgress>(extractEvents.Add)).GetAwaiter().GetResult();
+            Check.That(extracted.Succeeded, extracted.ErrorMessage ?? "rar extract failed");
+            Check.That(extractEvents.Any(e => e.Share > 0 && !string.IsNullOrEmpty(e.CurrentItem)), "expected live UnRAR.exe progress events");
+            Check.That(extractEvents.Any(e => e.Share >= 0.99), "expected UnRAR.exe progress to reach 100%");
+
+            string stageRoot = Path.Combine(dir, "stage");
+            var stageEvents = new List<ArchiveProgress>();
+            string locA = ArchiveBrowser.Location(compressed.OutputPath!, "partA.bin");
+            StagedArchiveTransfer staged = ArchiveBrowser.StageEntriesForTransferAsync([locA], ArchiveEngineKind.WinRar, detected, stageRoot, default, new SyncProgress<ArchiveProgress>(stageEvents.Add)).GetAwaiter().GetResult();
+            try
+            {
+                Check.That(staged.Succeeded, staged.ErrorMessage ?? "rar stage failed");
+                Check.That(stageEvents.Any(e => e.Share > 0 && e.CurrentItem == "partA.bin"), "expected live UnRAR.exe staging progress for partA.bin");
+            }
+            finally
+            {
+                ArchiveBrowser.CleanupStageDirectory(staged.StageDirectory);
+            }
+        });
+    }
+
+    private sealed class SyncProgress<T>(Action<T> onReport) : IProgress<T>
+    {
+        public void Report(T value) => onReport(value);
     }
 }

@@ -181,7 +181,8 @@ public static partial class ArchiveBrowser
         ArchiveEngineKind kind,
         ArchiveEngineAvailability? availability = null,
         string? tempRoot = null,
-        CancellationToken token = default)
+        CancellationToken token = default,
+        IProgress<ArchiveProgress>? progress = null)
     {
         if (!TrySplit(entryLocation, out string archivePath, out string innerPath) || innerPath.Length == 0)
             return new(false, null, "Not an archive entry.");
@@ -197,7 +198,7 @@ public static partial class ArchiveBrowser
         Directory.CreateDirectory(stageDir);
 
         ArchiveEngineAvailability detected = availability ?? ArchiveEngine.Detect();
-        ArchiveOperationResult extracted = await ExtractSpecificAsync(archivePath, [innerPath], stageDir, flatten: true, kind, detected, token);
+        ArchiveOperationResult extracted = await ExtractSpecificAsync(archivePath, [innerPath], stageDir, flatten: true, kind, detected, progress, token);
         if (!extracted.Succeeded)
         {
             TryDeleteDirectory(stageDir);
@@ -231,7 +232,8 @@ public static partial class ArchiveBrowser
         ArchiveEngineKind kind,
         ArchiveEngineAvailability? availability = null,
         string? tempRoot = null,
-        CancellationToken token = default)
+        CancellationToken token = default,
+        IProgress<ArchiveProgress>? progress = null)
     {
         if (entryLocations.Count == 0) return new(false, null, [], "No items selected.");
         if (!TrySplit(entryLocations[0], out string archivePath, out _))
@@ -267,8 +269,8 @@ public static partial class ArchiveBrowser
         Directory.CreateDirectory(fullStageDir);
         ArchiveEngineAvailability detected = availability ?? ArchiveEngine.Detect();
         ArchiveOperationResult extracted = innerPaths.Count > 0
-            ? await ExtractSpecificAsync(archivePath, innerPaths, fullStageDir, flatten: false, kind, detected, token)
-            : await ArchiveEngine.ExtractAsync(archivePath, fullStageDir, kind, detected, token);
+            ? await ExtractSpecificAsync(archivePath, innerPaths, fullStageDir, flatten: false, kind, detected, progress, token)
+            : await ArchiveEngine.ExtractAsync(archivePath, fullStageDir, kind, detected, token, progress);
 
         if (!extracted.Succeeded)
         {
@@ -320,7 +322,8 @@ public static partial class ArchiveBrowser
         string destinationDirectory,
         ArchiveEngineKind kind,
         ArchiveEngineAvailability? availability = null,
-        CancellationToken token = default)
+        CancellationToken token = default,
+        IProgress<ArchiveProgress>? progress = null)
     {
         if (entryLocations.Count == 0) return new(false, null, "No items selected.");
         if (!TrySplit(entryLocations[0], out string archivePath, out _))
@@ -337,10 +340,10 @@ public static partial class ArchiveBrowser
             }
         }
         if (innerPaths.Count == 0)
-            return await ArchiveEngine.ExtractAsync(archivePath, destinationDirectory, kind, availability, token);
+            return await ArchiveEngine.ExtractAsync(archivePath, destinationDirectory, kind, availability, token, progress);
 
         Directory.CreateDirectory(destinationDirectory);
-        return await ExtractSpecificAsync(archivePath, innerPaths, destinationDirectory, flatten: false, kind, availability ?? ArchiveEngine.Detect(), token);
+        return await ExtractSpecificAsync(archivePath, innerPaths, destinationDirectory, flatten: false, kind, availability ?? ArchiveEngine.Detect(), progress, token);
     }
 
     private static async Task<ArchiveOperationResult> ExtractSpecificAsync(
@@ -350,6 +353,7 @@ public static partial class ArchiveBrowser
         bool flatten,
         ArchiveEngineKind kind,
         ArchiveEngineAvailability detected,
+        IProgress<ArchiveProgress>? progress,
         CancellationToken token)
     {
         string ext = Path.GetExtension(archivePath);
@@ -361,29 +365,31 @@ public static partial class ArchiveBrowser
             // -op<dir> avoids passing a trailing backslash through ProcessStartInfo.ArgumentList (which doubles it when quoted).
             var args = new List<string> { flatten ? "e" : "x", "-or", "-p-", $"-op{outputDir}", archivePath };
             args.AddRange(innerPaths);
-            (ArchiveOperationResult res, int exitCode) = await RunProcessWithCodeAsync(unrar, args, destinationDirectory, oemEncoding: true, token);
+            (ArchiveOperationResult res, int exitCode) = await ArchiveEngine.RunProcessWithProgressAsync(unrar, args, destinationDirectory, oemEncoding: true, progress, token);
             // Exit code 11 = wrong/missing password: let WinRAR's GUI prompt for the password interactively.
-            if (!res.Succeeded && exitCode == 11 && detected.HasWinRar)
+            if (!res.Succeeded && exitCode == 11 && detected.HasWinRar && !token.IsCancellationRequested)
             {
                 var guiArgs = new List<string> { flatten ? "e" : "x", "-or", $"-op{outputDir}", archivePath };
                 guiArgs.AddRange(innerPaths);
-                (res, _) = await RunProcessWithCodeAsync(detected.WinRarExecutable!, guiArgs, destinationDirectory, oemEncoding: true, token);
+                (res, _) = await ArchiveEngine.RunProcessWithProgressAsync(detected.WinRarExecutable!, guiArgs, destinationDirectory, oemEncoding: true, progress: null, token);
             }
             return res;
         }
 
         if (detected.HasSevenZip)
         {
-            var args = new List<string> { flatten ? "e" : "x", "-aou", "-p", $"-o{outputDir}", archivePath };
+            var args = new List<string> { flatten ? "e" : "x", "-aou", "-p", "-bsp1", $"-o{outputDir}", archivePath };
             args.AddRange(innerPaths);
-            return await RunProcessOutputAsync(detected.SevenZipExecutable!, args, destinationDirectory, oemEncoding: false, token);
+            (ArchiveOperationResult sevenZipRes, _) = await ArchiveEngine.RunProcessWithProgressAsync(detected.SevenZipExecutable!, args, destinationDirectory, oemEncoding: false, progress, token);
+            return sevenZipRes;
         }
 
         if (detected.HasWinRar)
         {
             var args = new List<string> { flatten ? "e" : "x", "-or", "-p-", "-ibck", $"-op{outputDir}", archivePath };
             args.AddRange(innerPaths);
-            return await RunProcessOutputAsync(detected.WinRarExecutable!, args, destinationDirectory, oemEncoding: true, token);
+            (ArchiveOperationResult winRarRes, _) = await ArchiveEngine.RunProcessWithProgressAsync(detected.WinRarExecutable!, args, destinationDirectory, oemEncoding: true, progress: null, token);
+            return winRarRes;
         }
 
         return new(false, null, "No archive engine is available to extract this archive.");
@@ -621,61 +627,7 @@ public static partial class ArchiveBrowser
         }
     }
 
-    private static async Task<ArchiveOperationResult> RunProcessOutputAsync(string executable, IReadOnlyList<string> arguments, string outputPath, bool oemEncoding, CancellationToken token)
-    {
-        (ArchiveOperationResult res, _) = await RunProcessWithCodeAsync(executable, arguments, outputPath, oemEncoding, token);
-        return res;
-    }
-
-    private static async Task<(ArchiveOperationResult Result, int ExitCode)> RunProcessWithCodeAsync(string executable, IReadOnlyList<string> arguments, string outputPath, bool oemEncoding, CancellationToken token)
-    {
-        Process? process = null;
-        try
-        {
-            Encoding encoding = oemEncoding ? GetOemEncoding() : new UTF8Encoding(false);
-            var start = new ProcessStartInfo(executable)
-            {
-                UseShellExecute = false,
-                CreateNoWindow = true,
-                RedirectStandardInput = true,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                StandardOutputEncoding = encoding,
-                StandardErrorEncoding = encoding,
-            };
-            foreach (string arg in arguments) start.ArgumentList.Add(arg);
-            process = Process.Start(start);
-            if (process is null) return (new(false, null, "Could not start archive tool."), -1);
-            process.StandardInput.Close();
-            Task<string> stderrTask = process.StandardError.ReadToEndAsync(token);
-            Task<string> stdoutTask = process.StandardOutput.ReadToEndAsync(token);
-            await process.WaitForExitAsync(token);
-            string stderr = (await stderrTask).Trim();
-            string stdout = (await stdoutTask).Trim();
-            if (process.ExitCode == 0)
-                return (new(true, outputPath, null), 0);
-            string detail = !string.IsNullOrEmpty(stderr) ? stderr : !string.IsNullOrEmpty(stdout) ? stdout : $"Archive tool exited with code {process.ExitCode}.";
-            // Keep InfoBar message compact (last 2 non-empty lines).
-            string[] lines = detail.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
-            string compact = lines.Length > 2 ? string.Join(" ", lines[^2..]) : string.Join(" ", lines);
-            return (new(false, null, compact), process.ExitCode);
-        }
-        catch (OperationCanceledException)
-        {
-            try { if (process is { HasExited: false }) process.Kill(entireProcessTree: true); } catch { }
-            return (new(false, null, "Operation cancelled."), -1);
-        }
-        catch (Exception ex) when (ex is IOException or System.ComponentModel.Win32Exception)
-        {
-            return (new(false, null, ex.Message), -1);
-        }
-        finally
-        {
-            process?.Dispose();
-        }
-    }
-
-    private static Encoding GetOemEncoding()
+    internal static Encoding GetOemEncoding()
     {
         if (Interlocked.Exchange(ref _codePagesRegistered, 1) == 0)
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);

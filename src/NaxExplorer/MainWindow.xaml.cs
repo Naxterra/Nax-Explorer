@@ -2002,6 +2002,100 @@ public sealed partial class MainWindow : Window
         return error is null && !progress.IsCancelled && progress.Failures.Count == 0;
     }
 
+    /// <summary>
+    /// Runs an archive extract, stage, or compress operation with a cancellable OperationCard progress indicator.
+    /// When <paramref name="delayCard"/> is true, fast operations (under 250 ms) finish without flashing a card.
+    /// </summary>
+    internal async Task<T?> RunArchiveOperationAsync<T>(
+        string title,
+        Func<IProgress<ArchiveProgress>, CancellationToken, Task<(T? Value, string? Error)>> work,
+        bool delayCard = false)
+    {
+        using var cts = new CancellationTokenSource();
+        var progress = new OperationProgress();
+        progress.CancelledChanged += () =>
+        {
+            try { cts.Cancel(); }
+            catch (ObjectDisposedException) { }
+        };
+
+        OperationCard? card = null;
+        long lastUpdate = 0;
+        ArchiveProgress? latest = null;
+        IProgress<ArchiveProgress> reporter = new SyncProgress<ArchiveProgress>(p =>
+        {
+            Volatile.Write(ref latest, p);
+            OperationCard? activeCard = Volatile.Read(ref card);
+            if (activeCard is null) return;
+            long now = Environment.TickCount64;
+            if (p.Share < 1.0 && now - Interlocked.Read(ref lastUpdate) < 100) return;
+            Interlocked.Exchange(ref lastUpdate, now);
+            string? detail = FormatArchiveProgressDetail(p);
+            DispatcherQueue.SafeEnqueue(() => activeCard.Update(p.Share, detail));
+        });
+
+        void EnsureCard()
+        {
+            if (card is not null || _closed) return;
+            var created = new OperationCard(OperationsPanel, title, progress);
+            Volatile.Write(ref card, created);
+            if (Volatile.Read(ref latest) is { } snap)
+                created.Update(snap.Share, FormatArchiveProgressDetail(snap));
+        }
+
+        if (!delayCard) EnsureCard();
+
+        string? error = null;
+        T? value = default;
+        App.Instance?.OperationStarted();
+        try
+        {
+            Task<(T? Value, string? Error)> task = work(reporter, cts.Token);
+            if (delayCard && card is null)
+            {
+                Task completedFirst = await Task.WhenAny(task, Task.Delay(250));
+                if (completedFirst != task && !_closed)
+                    EnsureCard();
+            }
+            (value, error) = await task;
+        }
+        catch (OperationCanceledException)
+        {
+            error = null;
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            CrashLog.Write(ex);
+            error = ex.Message;
+        }
+        finally
+        {
+            App.Instance?.OperationEnded();
+        }
+
+        if (card is not null)
+            card.Finish(progress.IsCancelled ? null : error);
+        else if (!progress.IsCancelled && !string.IsNullOrEmpty(error) && !_closed)
+            ShowMessage(error, InfoBarSeverity.Error);
+
+        return progress.IsCancelled || !string.IsNullOrEmpty(error) ? default : value;
+    }
+
+    private sealed class SyncProgress<T>(Action<T> onReport) : IProgress<T>
+    {
+        public void Report(T value) => onReport(value);
+    }
+
+    private static string? FormatArchiveProgressDetail(ArchiveProgress p)
+    {
+        if (p.Share > 0)
+        {
+            int pct = (int)Math.Round(Math.Clamp(p.Share, 0.0, 1.0) * 100);
+            return !string.IsNullOrEmpty(p.CurrentItem) ? $"{pct}% - {p.CurrentItem}" : $"{pct}%";
+        }
+        return !string.IsNullOrEmpty(p.CurrentItem) ? p.CurrentItem : null;
+    }
+
     /// <summary>Shows one of the app's questions; when the window cannot show it, the answer is "cancel".</summary>
     private async Task<T?> AskSafelyAsync<T>(Func<Task<T?>> ask) where T : struct
     {
