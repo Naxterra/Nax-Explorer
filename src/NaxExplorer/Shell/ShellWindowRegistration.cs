@@ -473,7 +473,7 @@ internal sealed class ShellWindowRegistration : IDisposable
             // The parsed form exists for every place; the path form only for folders on disk.
             if (_parsed.Hwnd == IntPtr.Zero)
             {
-                _helper = Native.CreateWindowEx(0, "STATIC", "Nax Explorer", 0, 0, 0, 0, 0, _fromPath.Hwnd, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
+                _helper = Native.CreateWindowEx(0, "STATIC", "Nax-Explorer", 0, 0, 0, 0, 0, _fromPath.Hwnd, IntPtr.Zero, IntPtr.Zero, IntPtr.Zero);
                 _parsed.Hwnd = _helper;
             }
             Announce(_parsed, PidlBytes(pidl));

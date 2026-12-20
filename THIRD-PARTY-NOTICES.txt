@@ -1,8 +1,8 @@
-Third-party components in Nax Explorer
+Third-party components in Nax-Explorer
 
-Nax Explorer includes the following components from other authors. As section 8 of the Nax Source-Available License says, they are not covered by that license; each stays under its own license, whose text follows. The list is taken from the published app and the texts from the packages the build used.
+Nax-Explorer includes the following components from other authors. As section 8 of the Nax Source-Available License says, they are not covered by that license; each stays under its own license, whose text follows. The list is taken from the published app and the texts from the packages the build used.
 
-The AI model multilingual-e5-small (Microsoft, MIT license) is not part of the installation. Nax Explorer downloads it from https://huggingface.co/intfloat/multilingual-e5-small when the user turns on AI search.
+The AI model multilingual-e5-small (Microsoft, MIT license) is not part of the installation. Nax-Explorer downloads it from https://huggingface.co/intfloat/multilingual-e5-small when the user turns on AI search.
 
 ====================================================================================================
 Google.Protobuf 3.30.2

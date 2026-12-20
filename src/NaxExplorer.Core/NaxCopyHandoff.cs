@@ -71,7 +71,7 @@ public static class NaxCopyHandoff
 
     /// <summary>
     /// True when a copy or move can be safely handed off to Nax-Copy. Rejects shell places, archives, staged entries,
-    /// copy/move into self, and same-folder transfers (same-folder copies auto-rename in Nax Explorer and same-folder
+    /// copy/move into self, and same-folder transfers (same-folder copies auto-rename in Nax-Explorer and same-folder
     /// moves are no-ops).
     /// </summary>
     public static bool CanHandOffTransfer(IReadOnlyList<string> sources, string target, bool move)

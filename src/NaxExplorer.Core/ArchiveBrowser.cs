@@ -63,7 +63,7 @@ public static partial class ArchiveBrowser
     public static bool IsEntry(string location) => TrySplit(location, out _, out string inner) && inner.Length > 0;
 
     /// <summary>
-    /// True when <paramref name="path"/> can be opened directly inside a Nax Explorer pane using the active archive
+    /// True when <paramref name="path"/> can be opened directly inside a Nax-Explorer pane using the active archive
     /// engine (WinRAR's UnRAR/Rar for .rar, or 7-Zip for .7z/.rar/.tar/.gz/.iso/.cab/.wim). ZIP files continue to use
     /// CompressedFolders unless opened through 7-Zip/WinRAR tools.
     /// </summary>

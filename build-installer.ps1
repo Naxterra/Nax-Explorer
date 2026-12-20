@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-Publishes Nax Explorer as a self-contained x64 app and builds the installer with Inno Setup 7.
+Publishes Nax-Explorer as a self-contained x64 app and builds the installer with Inno Setup 7.
 
 .DESCRIPTION
 The installer is written to artifacts\installer. The version comes from Directory.Build.props unless -Version is given.
@@ -27,7 +27,7 @@ if (-not $Version) { throw "Directory.Build.props has no <Version>." }
 $publishDir = Join-Path $root 'artifacts\publish\win-x64'
 if (Test-Path $publishDir) { Remove-Item $publishDir -Recurse -Force }
 
-Write-Host "Publishing Nax Explorer $Version"
+Write-Host "Publishing Nax-Explorer $Version"
 dotnet publish $project -c Release -r win-x64 --self-contained -p:Platform=x64 -o $publishDir -p:Version=$Version -nologo -v q
 if ($LASTEXITCODE -ne 0) { throw "dotnet publish failed with exit code $LASTEXITCODE." }
 # Without these the app would only start on PCs that happen to have the same .NET installed, or AI search would fail.
@@ -64,11 +64,11 @@ $components = @($fromDeps) + @($shipped) | Sort-Object -Unique
 # One file with every component's name, version, copyright and full license and notice texts. It is installed next to
 # the app and kept in the repository root, where a change in the bundled packages shows up as a change to the file.
 $notices = [System.Collections.Generic.List[string]]::new()
-$notices.Add('Third-party components in Nax Explorer')
+$notices.Add('Third-party components in Nax-Explorer')
 $notices.Add('')
-$notices.Add('Nax Explorer includes the following components from other authors. As section 8 of the Nax Source-Available License says, they are not covered by that license; each stays under its own license, whose text follows. The list is taken from the published app and the texts from the packages the build used.')
+$notices.Add('Nax-Explorer includes the following components from other authors. As section 8 of the Nax Source-Available License says, they are not covered by that license; each stays under its own license, whose text follows. The list is taken from the published app and the texts from the packages the build used.')
 $notices.Add('')
-$notices.Add('The AI model multilingual-e5-small (Microsoft, MIT license) is not part of the installation. Nax Explorer downloads it from https://huggingface.co/intfloat/multilingual-e5-small when the user turns on AI search.')
+$notices.Add('The AI model multilingual-e5-small (Microsoft, MIT license) is not part of the installation. Nax-Explorer downloads it from https://huggingface.co/intfloat/multilingual-e5-small when the user turns on AI search.')
 $rule = '=' * 100
 foreach ($component in $components) {
     $id, $componentVersion = $component.Split('/')

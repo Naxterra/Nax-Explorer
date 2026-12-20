@@ -3322,7 +3322,7 @@ public sealed partial class FilePane : UserControl
             if (internalPaths is null && move)
             {
                 // External Move drops must report Move only after the transfer actually succeeds, so an external
-                // drag source can never delete files that were cancelled or failed in Nax Explorer.
+                // drag source can never delete files that were cancelled or failed in Nax-Explorer.
                 bool completed = await CheckedTransfer(paths, target, move, allowExternalHandoff: false);
                 e.AcceptedOperation = completed ? DataPackageOperation.Move : DataPackageOperation.None;
                 InteractionTrace.Record("drop-complete", dropStarted, new { Completed = completed, Move = move });

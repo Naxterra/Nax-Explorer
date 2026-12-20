@@ -5,7 +5,7 @@ using NaxExplorer.Services;
 
 namespace NaxExplorer.Shell;
 
-/// <summary>Turns the opt-in "open folders in Nax Explorer" setting into the registry entries of <see cref="ExplorerReplacement"/>.</summary>
+/// <summary>Turns the opt-in "open folders in Nax-Explorer" setting into the registry entries of <see cref="ExplorerReplacement"/>.</summary>
 internal static class ExplorerIntegration
 {
     /// <summary>

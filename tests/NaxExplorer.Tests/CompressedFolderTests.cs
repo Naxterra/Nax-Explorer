@@ -51,7 +51,7 @@ internal static class CompressedFolderTests
                 Check.That(!progress.IsCancelled && progress.Failures.Count == 0, "archive drag transfer failed");
             }
         });
-        yield return ("zip_open_routes_directly_and_restores_previous_handler", "Folder replacement sends the Windows ZIP handler directly to Nax Explorer, restores its prior command and DelegateExecute on disable, and preserves newer app choices.", () =>
+        yield return ("zip_open_routes_directly_and_restores_previous_handler", "Folder replacement sends the Windows ZIP handler directly to Nax-Explorer, restores its prior command and DelegateExecute on disable, and preserves newer app choices.", () =>
         {
             string scratch = @"Software\NaxExplorerTests\" + Guid.NewGuid().ToString("N");
             using var classes = Microsoft.Win32.Registry.CurrentUser.CreateSubKey(scratch, writable: true);
@@ -65,22 +65,22 @@ internal static class CompressedFolderTests
                 }
                 using (var winrar = classes.CreateSubKey(@"WinRAR.ZIP\shell\open\command")) winrar.SetValue("", "winrar.exe %1");
                 var replacement = new ExplorerReplacement(classes);
-                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer");
+                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer");
                 using (var command = classes.OpenSubKey(key)!)
                 {
                     Check.Equal("\"C:\\Apps\\Nax-Explorer.exe\" \"%1\"", command.GetValue("") as string);
                     Check.Equal("", command.GetValue("DelegateExecute") as string);
                 }
-                Check.That(!replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer", repair: true), "unchanged integration was rewritten");
+                Check.That(!replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer", repair: true), "unchanged integration was rewritten");
                 replacement.TurnOff();
                 using (var command = classes.OpenSubKey(key)!)
                 {
                     Check.Equal(@"C:\Windows\explorer.exe /idlist,%I,%L", command.GetValue("") as string);
                     Check.Equal("original-delegate", command.GetValue("DelegateExecute") as string);
                 }
-                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer");
+                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer");
                 using (var command = classes.OpenSubKey(key, writable: true)!) command.SetValue("", "new-handler.exe %1");
-                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer", repair: true);
+                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer", repair: true);
                 replacement.TurnOff();
                 using (var command = classes.OpenSubKey(key)!) Check.Equal("new-handler.exe %1", command.GetValue("") as string);
                 using (var winrar = classes.OpenSubKey(@"WinRAR.ZIP\shell\open\command")!) Check.Equal("winrar.exe %1", winrar.GetValue("") as string);

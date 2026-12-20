@@ -8,7 +8,7 @@ namespace NaxExplorer.Core;
 /// <summary>Recycle Bin availability and maximum per-item capacity configured on a volume.</summary>
 public sealed record RecycleBinVolumeInfo(bool HasRecycleBin, long? MaxCapacityBytes);
 
-/// <summary>Why a delete requires Nax Explorer's permanent-delete confirmation dialog.</summary>
+/// <summary>Why a delete requires Nax-Explorer's permanent-delete confirmation dialog.</summary>
 public enum PermanentDeleteReason
 {
     UserRequested,
@@ -25,7 +25,7 @@ public sealed record DeletePlan(
 /// <summary>
 /// Queries Windows Recycle Bin availability and per-volume quota so deletes to the Recycle Bin stay safe and undoable,
 /// while items on volumes without a Recycle Bin or items exceeding the volume's Recycle Bin capacity can be confirmed
-/// in Nax Explorer and deleted through <see cref="FastPermanentDelete"/> instead of slow single-threaded COM deletion.
+/// in Nax-Explorer and deleted through <see cref="FastPermanentDelete"/> instead of slow single-threaded COM deletion.
 /// </summary>
 public static class RecycleBins
 {
@@ -83,7 +83,7 @@ public static class RecycleBins
     /// <summary>
     /// Plans how <paramref name="paths"/> should be deleted. Normal deletes check each item's volume Recycle Bin
     /// policy and run a bounded metadata-only size check (never following links or hydrating cloud placeholders) so
-    /// items larger than the volume's Recycle Bin quota can prompt in Nax Explorer and use fast permanent deletion.
+    /// items larger than the volume's Recycle Bin quota can prompt in Nax-Explorer and use fast permanent deletion.
     /// </summary>
     public static DeletePlan PlanDelete(
         IReadOnlyList<string> paths,

@@ -427,7 +427,7 @@ internal static class ShellActions
         string? exe = Environment.ProcessPath;
         if (string.IsNullOrWhiteSpace(exe) || !File.Exists(exe))
         {
-            progress.AddFailure("Nax Explorer", Loc.T("ForceDeleteElevationFailed"));
+            progress.AddFailure("Nax-Explorer", Loc.T("ForceDeleteElevationFailed"));
             return;
         }
         string pipeName = $"NaxExplorer.ForceDelete.{Guid.NewGuid():N}";

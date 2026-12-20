@@ -1,8 +1,8 @@
 namespace NaxExplorer.Core;
 
 /// <summary>
-/// Pure filtering and placement rules for Windows shell context-menu entries merged into Nax Explorer's own menu.
-/// Removes duplicate verbs that Nax Explorer already provides, hides "Create shortcut" ("link"), collapses stray
+/// Pure filtering and placement rules for Windows shell context-menu entries merged into Nax-Explorer's own menu.
+/// Removes duplicate verbs that Nax-Explorer already provides, hides "Create shortcut" ("link"), collapses stray
 /// separators, and promotes Windows' usable "Open with" entry into the app's Open With slot right after Open.
 /// </summary>
 public static class ContextMenuFilter
@@ -38,7 +38,7 @@ public static class ContextMenuFilter
 
     /// <summary>
     /// True when a merged shell menu entry belongs to WinRAR's or 7-Zip's shell extension and would duplicate
-    /// Nax Explorer's own compact Archive submenu.
+    /// Nax-Explorer's own compact Archive submenu.
     /// </summary>
     public static bool IsArchiveExtensionEntry(string? verb, string text, bool hasChildren)
     {

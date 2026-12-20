@@ -3,7 +3,7 @@ using Microsoft.Win32;
 namespace NaxExplorer.Core;
 
 /// <summary>
-/// Lets Nax Explorer open folders instead of Explorer, for the current user only and only when the user turns it on.
+/// Lets Nax-Explorer open folders instead of Explorer, for the current user only and only when the user turns it on.
 /// Windows opens a folder or drive with the default verb of the "Directory" and "Drive" types, so the app adds its own
 /// verb there and makes it the default. Special places such as Home, which Win+E opens on current Windows versions,
 /// This PC, the Recycle Bin or Control Panel open through the "open" and "explore" commands of the general "Folder"

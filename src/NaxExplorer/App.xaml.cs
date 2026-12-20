@@ -73,7 +73,7 @@ public partial class App : Application
         {
             // Without a window the process would stay behind invisibly, so the user is told and the app ends.
             CrashLog.Write(exception);
-            Shell.Native.MessageBox(IntPtr.Zero, Loc.F("StartFailed", DataFolders.CrashLog), "Nax Explorer", 0x10);
+            Shell.Native.MessageBox(IntPtr.Zero, Loc.F("StartFailed", DataFolders.CrashLog), "Nax-Explorer", 0x10);
             Environment.Exit(1);
         }
     }
@@ -98,7 +98,7 @@ public partial class App : Application
     private bool _quitting;
 
     /// <summary>
-    /// Follows the "open folders in Nax Explorer" setting: while it is on, the app starts at sign-in, keeps running
+    /// Follows the "open folders in Nax-Explorer" setting: while it is on, the app starts at sign-in, keeps running
     /// without a window and catches Explorer windows other programs open; when it is off, all of that stops.
     /// </summary>
     internal void UpdateBackground()

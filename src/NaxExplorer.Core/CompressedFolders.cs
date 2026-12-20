@@ -117,7 +117,7 @@ public static class CompressedFolders
     };
 
     /// <summary>
-    /// True when opening this ZIP entry should stage a read-only copy into Nax Explorer's own temporary folder instead of
+    /// True when opening this ZIP entry should stage a read-only copy into Nax-Explorer's own temporary folder instead of
     /// relying on Windows' zipfldr handler, whose temporary copy disappears as soon as its COM folder object is released.
     /// Executables launched with the default verb keep Windows' handler so its dependency warning still applies.
     /// </summary>

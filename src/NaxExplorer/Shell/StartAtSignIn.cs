@@ -11,7 +11,8 @@ namespace NaxExplorer.Shell;
 internal static class StartAtSignIn
 {
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    public const string ValueName = "Nax Explorer";
+    public const string ValueName = "Nax-Explorer";
+    private const string LegacyValueName = "Nax Explorer";
 
     public static void Apply(bool on)
     {
@@ -24,18 +25,30 @@ internal static class StartAtSignIn
                 // Another copy of the app that is still there keeps its entry, as it keeps the folder entries, so
                 // starting a second copy never takes the start at sign-in away from the installed one.
                 string? current = run.GetValue(ValueName) as string;
-                if (current == command || OtherCopy(current) is { } other && File.Exists(other)) return;
-                run.SetValue(ValueName, command);
+                string? legacy = run.GetValue(LegacyValueName) as string;
+                if (OtherCopy(current) is { } other && !string.Equals(other, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase) && File.Exists(other)) return;
+                if (OtherCopy(legacy) is { } legacyOther && !string.Equals(legacyOther, Environment.ProcessPath, StringComparison.OrdinalIgnoreCase) && File.Exists(legacyOther)) return;
+                if (current != command) run.SetValue(ValueName, command);
+                DeleteOwnValue(run, LegacyValueName);
             }
-            else if (run.GetValue(ValueName) is string current && current.Contains("Nax-Explorer.exe", StringComparison.OrdinalIgnoreCase))
+            else
             {
-                // Only the app's own entry is removed, never one another program put under the same name.
-                run.DeleteValue(ValueName, throwOnMissingValue: false);
+                DeleteOwnValue(run, ValueName);
+                DeleteOwnValue(run, LegacyValueName);
             }
         }
         catch (Exception ex) when (ex is UnauthorizedAccessException or IOException or SecurityException)
         {
             CrashLog.Write(ex);
+        }
+    }
+
+    private static void DeleteOwnValue(RegistryKey run, string name)
+    {
+        if (run.GetValue(name) is string current && current.Contains("Nax-Explorer.exe", StringComparison.OrdinalIgnoreCase))
+        {
+            // Only the app's own entry is removed, never one another program put under the same name.
+            run.DeleteValue(name, throwOnMissingValue: false);
         }
     }
 

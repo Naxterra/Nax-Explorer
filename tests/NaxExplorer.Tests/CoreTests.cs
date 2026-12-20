@@ -454,8 +454,8 @@ internal static class CoreTests
                 using (Microsoft.Win32.RegistryKey command = classes.CreateSubKey(winE, writable: true)) command.SetValue("", "other.exe");
                 var replacement = new ExplorerReplacement(classes);
                 Check.Equal(null, replacement.RegisteredProgram(), "nothing registered yet");
-                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer");
-                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer");
+                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer");
+                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer");
                 Check.Equal(@"C:\Apps\Nax-Explorer.exe", replacement.RegisteredProgram(), "registered program");
                 foreach (string type in new[] { "Directory", "Drive" })
                 {
@@ -483,7 +483,7 @@ internal static class CoreTests
                 // Without anything set before, turning off removes every key the app made.
                 using Microsoft.Win32.RegistryKey clean = parent.CreateSubKey(name + "-clean", writable: true);
                 var fresh = new ExplorerReplacement(clean);
-                fresh.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer");
+                fresh.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer");
                 fresh.TurnOff();
                 Check.Equal(0, clean.SubKeyCount, "keys left behind");
             }
@@ -510,8 +510,8 @@ internal static class CoreTests
                     command.SetValue("DelegateExecute", "{11dbb47c-a525-400b-9e80-a54615a090c0}");
                 }
                 var replacement = new ExplorerReplacement(classes);
-                Check.That(replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer"), "the first turn-on writes the entries");
-                Check.That(!replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer"), "a second turn-on with everything in place wrote something");
+                Check.That(replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer"), "the first turn-on writes the entries");
+                Check.That(!replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer"), "a second turn-on with everything in place wrote something");
                 foreach (string verb in new[] { "open", "explore" })
                 {
                     using Microsoft.Win32.RegistryKey command = classes.OpenSubKey($@"Folder\shell\{verb}\command")!;
@@ -612,9 +612,9 @@ internal static class CoreTests
             {
                 using Microsoft.Win32.RegistryKey classes = parent.CreateSubKey(name, writable: true);
                 var replacement = new ExplorerReplacement(classes);
-                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer");
+                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer");
                 using (Microsoft.Win32.RegistryKey drive = classes.OpenSubKey(@"Drive\shell", writable: true)!) drive.SetValue("", "otherfm");
-                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer", repair: true);
+                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer", repair: true);
                 using (Microsoft.Win32.RegistryKey drive = classes.OpenSubKey(@"Drive\shell")!) Check.Equal("otherfm", drive.GetValue("") as string, "the drive verb another program set");
                 Check.That(replacement.IsDefault(), "folders still open in the app");
             }
@@ -638,13 +638,13 @@ internal static class CoreTests
                 // The Win+E key existed before, but without a command.
                 classes.CreateSubKey(open, writable: true).Dispose();
                 var replacement = new ExplorerReplacement(classes);
-                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer");
+                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer");
                 Check.That(replacement.IsDefault(), "the app's verb is the default after turning on");
                 replacement.TurnOff();
                 Check.That(classes.OpenSubKey(open + @"\command") is null, "the command key the app created was left behind");
                 using (Microsoft.Win32.RegistryKey key = classes.OpenSubKey(open)!) Check.Equal(0, key.ValueCount, "the app's notes on the Win+E key");
 
-                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer");
+                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer");
                 // Another file manager takes over afterwards.
                 using (Microsoft.Win32.RegistryKey shell = classes.OpenSubKey(@"Directory\shell", writable: true)!) shell.SetValue("", "otherfm");
                 using (Microsoft.Win32.RegistryKey command = classes.OpenSubKey(open + @"\command", writable: true)!) command.SetValue("", "\"otherfm.exe\"");
@@ -692,7 +692,7 @@ internal static class CoreTests
                 string open = $@"CLSID\{ExplorerReplacement.WinEClsid}\shell\opennewwindow";
                 using (Microsoft.Win32.RegistryKey command = classes.CreateSubKey(open + @"\command", writable: true)) command.SetValue("", "other.exe");
                 var replacement = new ExplorerReplacement(classes);
-                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer");
+                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer");
                 // An earlier build wrote the same entries but no note of its own command.
                 using (Microsoft.Win32.RegistryKey key = classes.OpenSubKey(open, writable: true)!) key.DeleteValue("NaxExplorerCommand");
                 replacement.TurnOff();
@@ -704,18 +704,18 @@ internal static class CoreTests
 
                 // A takeover that stopped after the app's notes but before the command was written is finished by the
                 // next turn-on, as the start-up repair does.
-                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer");
+                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer");
                 using (Microsoft.Win32.RegistryKey command = classes.OpenSubKey(open + @"\command", writable: true)!) command.SetValue("", "other.exe");
                 // After a finished takeover, the earlier program taking Win+E back with its old command keeps it.
-                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer");
+                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer");
                 using (Microsoft.Win32.RegistryKey command = classes.OpenSubKey(open + @"\command")!) Check.Equal("other.exe", command.GetValue("") as string, "the earlier program's reclaim of Win+E");
                 // A takeover that stopped before it finished leaves no "finished" note and is completed.
                 using (Microsoft.Win32.RegistryKey key = classes.OpenSubKey(open, writable: true)!) key.DeleteValue("NaxExplorerFinished");
-                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax Explorer");
+                replacement.TurnOn(@"C:\Apps\Nax-Explorer.exe", "Open in Nax-Explorer");
                 using (Microsoft.Win32.RegistryKey command = classes.OpenSubKey(open + @"\command")!) Check.Equal("\"C:\\Apps\\Nax-Explorer.exe\"", command.GetValue("") as string, "the interrupted takeover was finished");
 
                 using (Microsoft.Win32.RegistryKey command = classes.OpenSubKey(open + @"\command", writable: true)!) command.SetValue("", "\"otherfm.exe\"");
-                replacement.TurnOn(@"D:\Moved\Nax-Explorer.exe", "Open in Nax Explorer");
+                replacement.TurnOn(@"D:\Moved\Nax-Explorer.exe", "Open in Nax-Explorer");
                 Check.Equal(@"D:\Moved\Nax-Explorer.exe", replacement.RegisteredProgram(), "the folder verb follows the moved app");
                 using (Microsoft.Win32.RegistryKey command = classes.OpenSubKey(open + @"\command")!) Check.Equal("\"otherfm.exe\"", command.GetValue("") as string, "the later Win+E choice of another program");
             }

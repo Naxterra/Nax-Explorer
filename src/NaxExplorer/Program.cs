@@ -43,7 +43,7 @@ public static class Program
         {
             bool startedByOwnHandOff = Core.ShellPlaces.IsOwnHandOff(marker, place, DateTime.UtcNow);
             if (!startedByOwnHandOff && Core.ShellPlaces.MayHandOff(place, Core.DataFolders.HandOff, DateTime.UtcNow)) StartArguments.OpenInExplorer(place);
-            else Native.MessageBox(IntPtr.Zero, Loc.F("HandOffLoop", place), "Nax Explorer", 0x30);
+            else Native.MessageBox(IntPtr.Zero, Loc.F("HandOffLoop", place), "Nax-Explorer", 0x30);
             return 0;
         }
         StartPath = inApp ?? StartArguments.LocationFrom(args);

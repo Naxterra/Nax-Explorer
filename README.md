@@ -1,6 +1,6 @@
-# Nax Explorer
+# Nax-Explorer
 
-Nax Explorer is a dual-pane file manager for Windows 11 with a Fluent design, a built-in picture viewer, a preview pane and a search that finds documents by what they are about. The smart search runs entirely on the PC: a small multilingual AI model on the graphics card reads the documents in the folders you choose, and nothing is sent anywhere.
+Nax-Explorer is a dual-pane file manager for Windows 11 with a Fluent design, a built-in picture viewer, a preview pane and a search that finds documents by what they are about. The smart search runs entirely on the PC: a small multilingual AI model on the graphics card reads the documents in the folders you choose, and nothing is sent anywhere.
 
 ## Features
 

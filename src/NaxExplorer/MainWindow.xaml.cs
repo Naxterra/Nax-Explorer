@@ -490,7 +490,7 @@ public sealed partial class MainWindow : Window
     {
         string location = _active.Location;
         string name = _active.IsSearchOpen ? Loc.T("SearchResults") : FilePane.PlaceName(location);
-        Title = $"{name} - Nax Explorer";
+        Title = $"{name} - Nax-Explorer";
         // Written with the names Windows shows, as C:\Benutzer\Anna; the names come from the cache the address bar fills.
         TitleLocation.Text = PathTools.IsThisPc(location) ? Loc.T("ThisPC") : ShellNames.KnownPath(CompressedFolders.LogicalLocation(location));
     }
@@ -1296,7 +1296,7 @@ public sealed partial class MainWindow : Window
             if (own is null && move)
             {
                 // External Move drops must report Move only after the transfer actually succeeds, so an external
-                // drag source can never delete files that were cancelled or failed in Nax Explorer.
+                // drag source can never delete files that were cancelled or failed in Nax-Explorer.
                 if (await Task.Run(() => TransferCheck.Check(paths, node.Location, move)) != TransferProblem.None)
                 {
                     e.AcceptedOperation = DataPackageOperation.None;
@@ -1765,7 +1765,7 @@ public sealed partial class MainWindow : Window
 
     /// <summary>
     /// Deletes to the Recycle Bin, or for good with <paramref name="permanently"/> after the app asked. Items on a drive
-    /// without a Recycle Bin or larger than the drive's Recycle Bin capacity are confirmed in Nax Explorer and deleted
+    /// without a Recycle Bin or larger than the drive's Recycle Bin capacity are confirmed in Nax-Explorer and deleted
     /// through the fast permanent-delete pass instead of slow single-threaded COM deletion.
     /// Returns true when the operation completed without a reported failure or cancellation.
     /// </summary>

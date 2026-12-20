@@ -1,4 +1,4 @@
-﻿; Installer for Nax Explorer. Build it with build-installer.ps1, which publishes the app and passes AppVersion and
+﻿; Installer for Nax-Explorer. Build it with build-installer.ps1, which publishes the app and passes AppVersion and
 ; PublishDir to this script.
 
 #ifndef AppVersion
@@ -8,7 +8,7 @@
   #error PublishDir is not defined. Run build-installer.ps1 instead of compiling this script directly.
 #endif
 
-#define AppName "Nax Explorer"
+#define AppName "Nax-Explorer"
 #define AppExe "Nax-Explorer.exe"
 
 [Setup]
@@ -68,6 +68,11 @@ Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreve
 ; The same taskbar ID the app sets for itself, so a pinned shortcut and the running app share one taskbar button.
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: "Naxterra.NaxExplorer"
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: "Naxterra.NaxExplorer"; Tasks: desktopicon
+
+[InstallDelete]
+; Remove shortcuts created under the pre-0.1.49 unhyphenated name during upgrades.
+Type: files; Name: "{autoprograms}\Nax Explorer.lnk"
+Type: files; Name: "{autodesktop}\Nax Explorer.lnk"
 
 [Run]
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchApp}"; Flags: nowait postinstall skipifsilent
@@ -193,27 +198,41 @@ end;
 
 const
   // The hidden window the app keeps while it runs in the background; it must match BackgroundWindow.Title in the app.
-  BackgroundTitle = 'Nax Explorer Background';
+  BackgroundTitle = 'Nax-Explorer Background';
+  LegacyBackgroundTitle = 'Nax Explorer Background';
   RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
-  RunValue = 'Nax Explorer';
+  RunValue = 'Nax-Explorer';
+  LegacyRunValue = 'Nax Explorer';
   WM_CLOSE = $0010;
 
 // While the app opens folders instead of Explorer it runs in the background without a window, so the user could not
 // close it for setup. It is asked to end through its hidden window, and setup waits up to ten seconds for that.
-procedure CloseBackgroundApp;
+function CloseBackgroundWindow(const Title: String): Boolean;
 var
   Wnd: HWND;
   Tries: Integer;
 begin
-  Wnd := FindWindowByWindowName(BackgroundTitle);
+  Result := False;
+  Wnd := FindWindowByWindowName(Title);
   if Wnd = 0 then Exit;
+  Result := True;
   PostMessage(Wnd, WM_CLOSE, 0, 0);
   Tries := 0;
-  while (FindWindowByWindowName(BackgroundTitle) <> 0) and (Tries < 100) do
+  while (FindWindowByWindowName(Title) <> 0) and (Tries < 100) do
   begin
     Sleep(100);
     Tries := Tries + 1;
   end;
+end;
+
+procedure CloseBackgroundApp;
+var
+  Closed: Boolean;
+  Tries: Integer;
+begin
+  Closed := CloseBackgroundWindow(BackgroundTitle);
+  if CloseBackgroundWindow(LegacyBackgroundTitle) then Closed := True;
+  if not Closed then Exit;
   // The hidden window goes first; the app still saves its state and closes its index after it. Setup waits until the
   // app's mutex is free as well, so no program file or index file is still open when setup goes on.
   Tries := 0;
@@ -260,12 +279,18 @@ begin
 end;
 
 // Removes the sign-in entry, but only the app's own: a value of the same name another program wrote stays.
-procedure RemoveStartAtSignIn;
+procedure RemoveStartAtSignInValue(const Name: String);
 var
   Command: String;
 begin
-  if RegQueryStringValue(HKCU, RunKey, RunValue, Command) and (Pos('nax-explorer.exe', Lowercase(Command)) > 0) then
-    RegDeleteValue(HKCU, RunKey, RunValue);
+  if RegQueryStringValue(HKCU, RunKey, Name, Command) and (Pos('nax-explorer.exe', Lowercase(Command)) > 0) then
+    RegDeleteValue(HKCU, RunKey, Name);
+end;
+
+procedure RemoveStartAtSignIn;
+begin
+  RemoveStartAtSignInValue(RunValue);
+  RemoveStartAtSignInValue(LegacyRunValue);
 end;
 
 procedure RemoveZipOpenTempRoot(const BaseTemp: String);

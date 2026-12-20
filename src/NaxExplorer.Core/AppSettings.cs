@@ -85,7 +85,7 @@ public sealed class AppSettings
     public string RightStart { get; set; } = "";
 
     /// <summary>
-    /// Folders, drives and Win+E open Nax Explorer instead of Explorer. Off until the user turns it on, because it
+    /// Folders, drives and Win+E open Nax-Explorer instead of Explorer. Off until the user turns it on, because it
     /// changes entries for this user in the registry (see <see cref="ExplorerReplacement"/>).
     /// </summary>
     public bool ReplaceExplorer { get; set; }

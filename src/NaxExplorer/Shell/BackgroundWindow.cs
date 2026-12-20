@@ -8,7 +8,7 @@ namespace NaxExplorer.Shell;
 internal sealed class BackgroundWindow : IDisposable
 {
     /// <summary>The title setup looks for; it must match the installer script.</summary>
-    public const string Title = "Nax Explorer Background";
+    public const string Title = "Nax-Explorer Background";
 
     private const int WmClose = 0x0010;
     private const int WmQueryEndSession = 0x0011;

@@ -6,7 +6,7 @@
     xmlns:local="using:NaxExplorer"
     xmlns:controls="using:NaxExplorer.Controls"
     xmlns:models="using:NaxExplorer.Models"
-    Title="Nax Explorer">
+    Title="Nax-Explorer">
 
     <Grid x:Name="Root" KeyDown="Root_KeyDown" PreviewKeyDown="Root_PreviewKeyDown">
         <Grid.Resources>

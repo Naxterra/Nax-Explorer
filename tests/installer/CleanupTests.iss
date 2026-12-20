@@ -1,5 +1,5 @@
 [Setup]
-AppName=Nax Explorer cleanup regression tests
+AppName=Nax-Explorer cleanup regression tests
 AppVersion=1
 DefaultDirName={tmp}\NaxExplorerCleanupTests
 CreateAppDir=no

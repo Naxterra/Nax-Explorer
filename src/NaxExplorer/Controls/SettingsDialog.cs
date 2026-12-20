@@ -204,7 +204,7 @@ internal sealed partial class SettingsDialog : ContentDialog
         }
         content.Children.Add(new TextBlock
         {
-            Text = $"Nax Explorer {typeof(SettingsDialog).Assembly.GetName().Version?.ToString(3)}  ·  © 2026 Naxterra  ·  {Loc.T("LicenseNote")}",
+            Text = $"Nax-Explorer {typeof(SettingsDialog).Assembly.GetName().Version?.ToString(3)}  ·  © 2026 Naxterra  ·  {Loc.T("LicenseNote")}",
             FontSize = 11,
             TextWrapping = TextWrapping.Wrap,
             Style = (Style)Application.Current.Resources["TertiaryTextStyle"],

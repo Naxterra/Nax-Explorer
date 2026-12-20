@@ -9,7 +9,7 @@ using System.Text.Json;
 
 namespace NaxStartMenu.Integration;
 
-// Wire format v1, shared by Nax Explorer and Nax-StartMenu. Keep the copies in both repositories in sync.
+// Wire format v1, shared by Nax-Explorer and Nax-StartMenu. Keep the copies in both repositories in sync.
 public sealed record PinGroup(string Id, string Name);
 public sealed record PinRequest(string Operation, string? AppId = null, string? GroupId = null, int Version = 1);
 public sealed record PinReply(bool Success, string? Error = null, List<PinGroup>? Groups = null);
