@@ -256,25 +256,32 @@ public static partial class SystemActivity
 }
 
 /// <summary>
-/// Owns the loaded model. It is loaded on first use and released after a few idle minutes, so the graphics memory and
-/// RAM it needs are only taken while indexing or searching. Callers hold a lease while they use it.
+/// Owns the loaded model. It is loaded on first use and released promptly after background indexing finishes, on
+/// fullscreen or battery pauses, or after an idle search window, so graphics memory and RAM are only held while needed.
+/// Callers hold a lease while they use it.
 /// </summary>
 public sealed class EmbedderHost : IDisposable
 {
+    public static readonly TimeSpan DefaultIdleTime = TimeSpan.FromMinutes(2);
+    public static readonly TimeSpan DefaultBackgroundIdleTime = TimeSpan.FromSeconds(20);
+
     private readonly Func<IEmbedder> _factory;
     private readonly TimeSpan _idleTime;
+    private readonly TimeSpan _backgroundIdleTime;
     private readonly Lock _gate = new();
     private readonly Timer _timer;
     private IEmbedder? _embedder;
     private int _leases;
-    private DateTime _lastUse;
+    private DateTime _releaseAfter;
     private bool _disposed;
 
-    public EmbedderHost(Func<IEmbedder> factory, TimeSpan? idleTime = null)
+    public EmbedderHost(Func<IEmbedder> factory, TimeSpan? idleTime = null, TimeSpan? backgroundIdleTime = null, TimeSpan? pollInterval = null)
     {
         _factory = factory;
-        _idleTime = idleTime ?? TimeSpan.FromMinutes(4);
-        _timer = new Timer(_ => ReleaseIfIdle(), null, TimeSpan.FromSeconds(30), TimeSpan.FromSeconds(30));
+        _idleTime = idleTime ?? DefaultIdleTime;
+        _backgroundIdleTime = backgroundIdleTime ?? (_idleTime < DefaultBackgroundIdleTime ? _idleTime : DefaultBackgroundIdleTime);
+        TimeSpan poll = pollInterval ?? TimeSpan.FromSeconds(10);
+        _timer = new Timer(_ => ReleaseIfIdle(), null, poll, poll);
     }
 
     /// <summary>Where the model runs, or null while it is not loaded.</summary>
@@ -294,30 +301,55 @@ public sealed class EmbedderHost : IDisposable
         }
     }
 
-    /// <summary>Loads the model when needed. Dispose the lease when done; the model stays loaded until it is idle.</summary>
-    public Lease Acquire()
+    /// <summary>Loads the model when needed. Dispose the lease when done; the model stays warm until idle.</summary>
+    public Lease Acquire() => Acquire(_idleTime);
+
+    /// <summary>Loads the model for background indexing using the shorter background idle hold.</summary>
+    public Lease AcquireBackground() => Acquire(_backgroundIdleTime);
+
+    private Lease Acquire(TimeSpan holdDuration)
     {
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
             _embedder ??= _factory();
             _leases++;
-            _lastUse = DateTime.UtcNow;
-            return new Lease(this, _embedder);
+            ExtendHold(holdDuration);
+            return new Lease(this, _embedder, holdDuration);
         }
     }
 
-    private void Return()
+    private void ExtendHold(TimeSpan holdDuration)
+    {
+        DateTime candidate = DateTime.UtcNow + holdDuration;
+        if (candidate > _releaseAfter) _releaseAfter = candidate;
+    }
+
+    private void Return(TimeSpan holdDuration)
     {
         lock (_gate)
         {
             _leases--;
-            _lastUse = DateTime.UtcNow;
+            ExtendHold(holdDuration);
             if (_disposed && _leases == 0)
             {
                 _embedder?.Dispose();
                 _embedder = null;
+                _releaseAfter = DateTime.MinValue;
             }
+        }
+    }
+
+    /// <summary>Releases the loaded model immediately when no search or indexing lease is active.</summary>
+    public bool ReleaseIfUnused()
+    {
+        lock (_gate)
+        {
+            if (_embedder is null || _leases > 0) return false;
+            _embedder.Dispose();
+            _embedder = null;
+            _releaseAfter = DateTime.MinValue;
+            return true;
         }
     }
 
@@ -325,9 +357,10 @@ public sealed class EmbedderHost : IDisposable
     {
         lock (_gate)
         {
-            if (_embedder is null || _leases > 0 || DateTime.UtcNow - _lastUse < _idleTime) return;
+            if (_embedder is null || _leases > 0 || DateTime.UtcNow < _releaseAfter) return;
             _embedder.Dispose();
             _embedder = null;
+            _releaseAfter = DateTime.MinValue;
         }
     }
 
@@ -341,11 +374,12 @@ public sealed class EmbedderHost : IDisposable
             {
                 _embedder?.Dispose();
                 _embedder = null;
+                _releaseAfter = DateTime.MinValue;
             }
         }
     }
 
-    public sealed class Lease(EmbedderHost host, IEmbedder embedder) : IDisposable
+    public sealed class Lease(EmbedderHost host, IEmbedder embedder, TimeSpan holdDuration) : IDisposable
     {
         private int _returned;
 
@@ -353,7 +387,7 @@ public sealed class EmbedderHost : IDisposable
 
         public void Dispose()
         {
-            if (Interlocked.Exchange(ref _returned, 1) == 0) host.Return();
+            if (Interlocked.Exchange(ref _returned, 1) == 0) host.Return(holdDuration);
         }
     }
 }
@@ -594,6 +628,7 @@ public sealed class Indexer : IDisposable
             bool userPaused = UserPaused;
             SystemActivity.Reason reason = userPaused ? SystemActivity.Reason.None : ActivityReason();
             if (!userPaused && reason == SystemActivity.Reason.None) return true;
+            _host.ReleaseIfUnused();
             Report(IndexerPhase.Paused, null, userPaused ? "user" : reason == SystemActivity.Reason.FullScreen ? "fullscreen" : "battery", force: _status.Phase != IndexerPhase.Paused);
             _wake.WaitOne(TimeSpan.FromSeconds(1));
         }
@@ -902,7 +937,7 @@ public sealed class Indexer : IDisposable
         float[][] vectors = [];
         if (inputs.Count > 0)
         {
-            using EmbedderHost.Lease lease = _host.Acquire();
+            using EmbedderHost.Lease lease = _host.AcquireBackground();
             vectors = lease.Embedder.Embed(inputs, _stop.Token);
         }
         int next = 0;

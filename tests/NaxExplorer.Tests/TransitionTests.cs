@@ -210,6 +210,47 @@ internal static class TransitionTests
             }
             finally { embedder.Release.Set(); }
         });
+
+        yield return ("background_indexing_releases_model_faster_than_interactive_search_without_shortening_search_warm_hold", "Background indexing releases the model after the short background idle hold, while a background lease never shortens an active interactive search warm hold.", () =>
+        {
+            using var host = new EmbedderHost(() => new FakeEmbedder(),
+                idleTime: TimeSpan.FromSeconds(5),
+                backgroundIdleTime: TimeSpan.FromMilliseconds(100),
+                pollInterval: TimeSpan.FromMilliseconds(25));
+            using (host.AcquireBackground()) Check.That(host.IsLoaded, "background lease did not load the model");
+            Until(() => !host.IsLoaded, "background lease did not release promptly", 2);
+
+            using (host.Acquire()) Check.That(host.IsLoaded, "interactive lease did not load the model");
+            using (host.AcquireBackground()) { }
+            Thread.Sleep(300);
+            Check.That(host.IsLoaded, "background lease shortened interactive warm hold");
+        });
+
+        yield return ("pause_releases_idle_embedder_immediately_without_disturbing_active_lease", "Entering pause releases an idle model immediately instead of waiting for the idle timer, while leaving an actively leased search untouched until it finishes.", () =>
+        {
+            string root = Fixtures.TempFolder("pause-release");
+            Fixtures.Write(root, "note.txt", "release VRAM on pause");
+            using var store = Store();
+            using var host = new EmbedderHost(() => new FakeEmbedder(),
+                idleTime: TimeSpan.FromMinutes(5),
+                backgroundIdleTime: TimeSpan.FromMinutes(5));
+            int ac = 1;
+            using var indexer = new Indexer(store, host, (full, battery) => Reason(full, battery, Volatile.Read(ref ac))) { PauseInFullScreen = false };
+            indexer.Start([root]);
+            Until(() => store.Counts().Documents == 1 && indexer.Status.Phase == IndexerPhase.Idle, "initial index");
+            Check.That(host.IsLoaded, "model should still be loaded during the idle hold");
+
+            EmbedderHost.Lease activeSearch = host.Acquire();
+            try
+            {
+                Volatile.Write(ref ac, 0);
+                Until(() => indexer.Status.Phase == IndexerPhase.Paused, "pause with active lease", 3);
+                Check.That(host.IsLoaded, "pause disposed an actively leased model");
+            }
+            finally { activeSearch.Dispose(); }
+
+            Until(() => !host.IsLoaded, "pause did not release the idle model after the active lease ended", 3);
+        });
     }
 
     private static SystemActivity.Reason Reason(bool full, bool battery, int ac) =>
