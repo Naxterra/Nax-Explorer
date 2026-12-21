@@ -441,7 +441,7 @@ internal static class Loc
         ["DeleteIndex"] = ("Rebuild the index", "Index neu aufbauen"),
         ["DeleteIndexAndModel"] = ("Delete index and model", "Index und Modell löschen"),
         ["AiDataLocation"] = ("Index and model are kept in {0}.", "Index und Modell liegen in {0}."),
-        ["LicenseNote"] = ("Nax Source-Available License 1.0", "Nax Source-Available License 1.0"),
+        ["LicenseNote"] = ("Nax Source-Available License 1.1", "Nax Source-Available License 1.1"),
         ["StartFailed"] = ("Nax-Explorer could not start. The details are in {0}.", "Nax-Explorer konnte nicht starten. Die Einzelheiten stehen in {0}."),
     };
 }
