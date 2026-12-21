@@ -70,7 +70,7 @@ Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: 
 Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExe}"; AppUserModelID: "Naxterra.NaxExplorer"; Tasks: desktopicon
 
 [InstallDelete]
-; Remove shortcuts created under the pre-0.1.49 unhyphenated name during upgrades.
+; Remove shortcuts created under the pre-0.1.50 unhyphenated name during upgrades.
 Type: files; Name: "{autoprograms}\Nax Explorer.lnk"
 Type: files; Name: "{autodesktop}\Nax Explorer.lnk"
 
