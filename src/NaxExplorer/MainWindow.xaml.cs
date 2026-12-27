@@ -199,7 +199,7 @@ public sealed partial class MainWindow : Window
     internal bool HandleHookedKey(int virtualKey)
     {
         if (virtualKey != 0x76 || Viewer.Visibility == Visibility.Visible || Root.XamlRoot is null || HasOpenDialog()) return false;
-        if (FocusManager.GetFocusedElement(Root.XamlRoot) is TextBox or AutoSuggestBox or PasswordBox) return false;
+        if (IsTextInput(FocusManager.GetFocusedElement(Root.XamlRoot) as DependencyObject)) return false;
         if (Native.IsKeyDown(0x11) || Native.IsKeyDown(0x12)) return false;
         DispatcherQueue.SafeEnqueue(() => _active.TransferToOtherPane(move: false));
         return true;
@@ -2329,6 +2329,13 @@ public sealed partial class MainWindow : Window
 
     // ---------------------------------------------------------------- keyboard
 
+    private static bool IsTextInput(DependencyObject? source)
+    {
+        for (var node = source; node is not null; node = VisualTreeHelper.GetParent(node))
+            if (node is TextBox or AutoSuggestBox or PasswordBox or RichEditBox) return true;
+        return false;
+    }
+
     /// <summary>F8 moves the selection to the other pane. F7 (copy) comes through the keyboard hook instead.</summary>
     private void Root_PreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
@@ -2338,7 +2345,7 @@ public sealed partial class MainWindow : Window
             return;
         }
         if (e.Key != VirtualKey.F8) return;
-        if (e.OriginalSource is TextBox or AutoSuggestBox or PasswordBox) return;
+        if (IsTextInput(e.OriginalSource as DependencyObject)) return;
         _active.TransferToOtherPane(move: true);
         e.Handled = true;
     }
@@ -2347,7 +2354,7 @@ public sealed partial class MainWindow : Window
     {
         if (Viewer.Visibility == Visibility.Visible) return;
         bool ctrl = Native.IsKeyDown(0x11), shift = Native.IsKeyDown(0x10), alt = Native.IsKeyDown(0x12);
-        bool inText = e.OriginalSource is TextBox or AutoSuggestBox or PasswordBox;
+        bool inText = IsTextInput(e.OriginalSource as DependencyObject);
         bool handled = true;
         switch (e.Key)
         {
@@ -2387,6 +2394,9 @@ public sealed partial class MainWindow : Window
                 break;
             case VirtualKey.F2 when !inText:
                 _active.BeginRename();
+                break;
+            case VirtualKey.Delete when !inText && !ctrl && !alt && !HasOpenDialog():
+                if (!e.KeyStatus.WasKeyDown) _active.Delete(permanently: shift);
                 break;
             case VirtualKey.F when ctrl:
             case VirtualKey.E when ctrl:

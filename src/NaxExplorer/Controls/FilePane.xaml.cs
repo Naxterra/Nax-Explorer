@@ -240,7 +240,7 @@ public sealed partial class FilePane : UserControl
         if (list.SelectedIndex < 0 && _items.Count > 0)
         {
             // Focus goes to the first row without selecting it, as in Explorer.
-            if (list.ContainerFromIndex(0) is ListViewItem first)
+            if (list.ContainerFromIndex(0) is Control first)
             {
                 first.Focus(FocusState.Programmatic);
                 return;
@@ -1536,7 +1536,9 @@ public sealed partial class FilePane : UserControl
         if (!current.Properties.IsLeftButtonPressed)
         {
             // The button was released outside the list, where the release was not seen.
+            bool wasDragging = _marqueeGesture.Dragging;
             EndMarquee();
+            if (wasDragging && !_closed) FocusList();
             return;
         }
         if (_marqueeGesture.Move(current.Position.X, current.Position.Y) && !BeginMarquee(e)) return;
@@ -1758,8 +1760,10 @@ public sealed partial class FilePane : UserControl
             try { list.SelectedItems.Clear(); }
             finally { _adjustingSelection = false; }
         }
+        bool focusList = dragged || !_marqueePressedOnItem;
         if (InteractionTrace.Enabled) InteractionTrace.Record("mouse-release", data: new { Dragged = dragged, Point = e.GetCurrentPoint(ContentArea).Position, Selected = _marqueeList?.SelectedRanges.Select(r => new { r.FirstIndex, r.Length }).ToArray() });
         EndMarquee();
+        if (focusList && !_closed) FocusList();
         if (dragged) e.Handled = true;
     }
 
@@ -1845,7 +1849,7 @@ public sealed partial class FilePane : UserControl
             case VirtualKey.Back:
                 GoUp();
                 break;
-            case VirtualKey.Delete:
+            case VirtualKey.Delete when !ctrl && !alt:
                 if (!e.KeyStatus.WasKeyDown) Delete(permanently: shift);
                 break;
             case VirtualKey.F2:
