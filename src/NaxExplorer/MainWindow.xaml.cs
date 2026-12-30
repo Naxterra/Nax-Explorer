@@ -1745,6 +1745,9 @@ public sealed partial class MainWindow : Window
                             ? retryStarted => TransferCoreAsync(failedPaths, target, move, allowExternalHandoff, allowRetry: true, choice, confirmedConflicts, retryStarted)
                             : null;
                     }
+                    : null,
+                buildEndAndRetryAction: allowRetry
+                    ? (progress, retryOp) => BuildEndAndRetryAction(progress, retryOp)
                     : null);
         }
         finally
@@ -1892,7 +1895,7 @@ public sealed partial class MainWindow : Window
                 return failedPaths.Count > 0
                     ? retryStarted => DeleteCoreAsync(failedPaths, permanently, confirmedPermanent, retryStarted)
                     : null;
-            });
+            }, BuildEndAndRetryAction);
         }
         finally
         {
@@ -2033,12 +2036,42 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private (string Label, Func<Action, Task> Action)? BuildEndAndRetryAction(OperationProgress progress, Func<Action, Task>? retryOperation)
+    {
+        if (retryOperation is null) return null;
+        List<LockingProcessInfo> allLocking = progress.Failures
+            .Where(f => f.LockingProcesses is { Count: > 0 })
+            .SelectMany(f => f.LockingProcesses!)
+            .ToList();
+        if (allLocking.Count == 0) return null;
+        List<LockingProcessInfo> closable = LockingProcessGuard.FilterClosableProcesses(allLocking, Environment.ProcessId, out bool hasProtected);
+        if (hasProtected || closable.Count == 0) return null;
+        string label = closable.Count == 1
+            ? Loc.F("EndAppAndRetryButton", closable[0].AppName)
+            : Loc.T("EndAppsAndRetryButton");
+        return (label, async onStarted =>
+        {
+            if (_closed) return;
+            if (await AskSafelyAsync(async () => (bool?)await FileOperationDialogs.ConfirmEndLockingAppsAsync(Root.XamlRoot, Root.RequestedTheme, closable)) != true)
+                return;
+            (bool allClosed, List<string> failedNames) = await Task.Run(() => ShellActions.CloseLockingProcesses(closable));
+            if (_closed) return;
+            if (!allClosed)
+            {
+                ShowMessage(Loc.F("EndAppFailed", string.Join(", ", failedNames.Distinct(StringComparer.OrdinalIgnoreCase))), InfoBarSeverity.Error);
+                return;
+            }
+            await retryOperation(onStarted);
+        });
+    }
+
     /// <summary>Runs one operation with its progress card; a failure ends up on the card instead of being thrown.</summary>
     private async Task<bool> RunOperationAsync(
         string title,
         Func<OperationProgress, Task> run,
         Func<OperationProgress, Func<Action, Task>?>? buildForceDeleteAction = null,
-        Func<OperationProgress, Func<Action, Task>?>? buildRetryAction = null)
+        Func<OperationProgress, Func<Action, Task>?>? buildRetryAction = null,
+        Func<OperationProgress, Func<Action, Task>?, (string Label, Func<Action, Task> Action)?>? buildEndAndRetryAction = null)
     {
         var progress = new OperationProgress();
         var card = new OperationCard(OperationsPanel, title, progress);
@@ -2074,7 +2107,8 @@ public sealed partial class MainWindow : Window
         bool hasFailure = error is not null || progress.Failures.Count > 0;
         Func<Action, Task>? forceAction = progress.IsCancelled || _closed ? null : buildForceDeleteAction?.Invoke(progress);
         Func<Action, Task>? retryAction = progress.IsCancelled || _closed || !hasFailure ? null : buildRetryAction?.Invoke(progress);
-        card.Finish(error, forceAction, retryAction);
+        (string Label, Func<Action, Task> Action)? endAndRetryAction = progress.IsCancelled || _closed || !hasFailure ? null : buildEndAndRetryAction?.Invoke(progress, retryAction);
+        card.Finish(error, forceAction, retryAction, endAndRetryAction);
         return error is null && !progress.IsCancelled && progress.Failures.Count == 0;
     }
 

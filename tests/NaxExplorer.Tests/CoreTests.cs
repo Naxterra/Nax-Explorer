@@ -409,6 +409,35 @@ internal static class CoreTests
             Check.Sequence([@"C:\src\a.txt", @"C:\src\b.txt"], partialUnmatchedFallback, "any unmatched failure falls back to all original sources instead of dropping it");
         });
 
+        yield return ("locking_process_guard_blocks_self_system_windows_dir_and_mixed_protected_sets", "LockingProcessGuard blocks closing Nax-Explorer itself, system/service/Explorer processes, and anything under the Windows folder, while allowing and deduplicating user-space apps.", () =>
+        {
+            const int selfPid = 4242;
+            const string winDir = @"C:\Windows";
+            var modFinder = new LockingProcessInfo(16320, "ModFinder", "ModFinder", @"G:\Spiele\Mods\ModFinder\ModFinder.exe");
+            var modFinderDup = new LockingProcessInfo(16320, "ModFinder", "ModFinder", @"G:\Spiele\Mods\ModFinder\ModFinder.exe");
+            var self = new LockingProcessInfo(selfPid, "Nax-Explorer", "Nax-Explorer", @"C:\Users\Test\AppData\Local\Programs\Nax-Explorer\Nax-Explorer.exe");
+            var system = new LockingProcessInfo(4, "System", "System");
+            var explorer = new LockingProcessInfo(2000, "Windows Explorer", "explorer", @"C:\Windows\explorer.exe");
+            var winBinary = new LockingProcessInfo(3000, "Helper", "customhelper", @"C:\Windows\System32\customhelper.exe");
+            var service = new LockingProcessInfo(4000, "SomeService", "somesvc", @"C:\Program Files\Vendor\svc.exe", IsProtectedType: true);
+
+            Check.That(!LockingProcessGuard.IsProtectedProcess(modFinder, selfPid, winDir), "user-space ModFinder must be closable");
+            Check.That(LockingProcessGuard.IsProtectedProcess(self, selfPid, winDir), "current process must be protected");
+            Check.That(LockingProcessGuard.IsProtectedProcess(system, selfPid, winDir), "PID 4 System must be protected");
+            Check.That(LockingProcessGuard.IsProtectedProcess(explorer, selfPid, winDir), "explorer.exe must be protected");
+            Check.That(LockingProcessGuard.IsProtectedProcess(winBinary, selfPid, winDir), "binaries inside Windows directory must be protected");
+            Check.That(LockingProcessGuard.IsProtectedProcess(service, selfPid, winDir), "Restart Manager service/critical types must be protected");
+
+            List<LockingProcessInfo> allowed = LockingProcessGuard.FilterClosableProcesses([modFinder, modFinderDup], selfPid, out bool hasProtected, winDir);
+            Check.That(!hasProtected, "user-space app list should not flag protected");
+            Check.Equal(1, allowed.Count, "duplicate PIDs should deduplicate to one entry");
+            Check.Equal(16320, allowed[0].Pid, "closable PID matches");
+
+            List<LockingProcessInfo> mixed = LockingProcessGuard.FilterClosableProcesses([modFinder, service], selfPid, out bool mixedProtected, winDir);
+            Check.That(mixedProtected, "mixed set with a protected service must flag protected");
+            Check.Equal(0, mixed.Count, "mixed set with a protected process must return empty");
+        });
+
         yield return ("search_results_keep_their_order_until_a_column_is_chosen", "Search results stay in the order found, which is the relevance, until a column is chosen; then they sort by name, date or size in either direction.", () =>
         {
             var found = new List<FileEntry>

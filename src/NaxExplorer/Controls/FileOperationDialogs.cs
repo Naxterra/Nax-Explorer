@@ -103,6 +103,23 @@ internal static class FileOperationDialogs
         return await dialog.ShowAsync() == ContentDialogResult.Primary;
     }
 
+    /// <summary>Asks before closing one or more user-space programs that are locking failed files.</summary>
+    public static async Task<bool> ConfirmEndLockingAppsAsync(XamlRoot root, ElementTheme theme, IReadOnlyList<LockingProcessInfo> processes)
+    {
+        string list = string.Join(", ", processes.Select(p => $"{p.AppName} (PID {p.Pid})"));
+        var dialog = new ContentDialog
+        {
+            XamlRoot = root,
+            RequestedTheme = theme,
+            Title = Loc.T(processes.Count == 1 ? "EndAppConfirmTitle" : "EndAppsConfirmTitle"),
+            Content = new TextBlock { Text = Loc.F("EndAppConfirmText", list), TextWrapping = TextWrapping.Wrap },
+            PrimaryButtonText = Loc.T("EndAppConfirmButton"),
+            CloseButtonText = Loc.T("Cancel"),
+            DefaultButton = ContentDialogButton.Close,
+        };
+        return await dialog.ShowAsync() == ContentDialogResult.Primary;
+    }
+
     /// <summary>True when the drive of <paramref name="path"/> has a Recycle Bin, so a delete there can be undone.</summary>
     public static bool HasRecycleBin(string path) => RecycleBins.HasRecycleBin(path);
 }

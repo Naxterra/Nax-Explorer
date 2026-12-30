@@ -18,13 +18,17 @@ internal sealed class OperationCard : UserControl
     private readonly ProgressBar _bar = new() { Maximum = 1, IsIndeterminate = true };
     private readonly Button _action = new() { Padding = new Thickness(10, 3, 10, 3) };
     private readonly Button _retry = new() { Padding = new Thickness(10, 3, 10, 3), Visibility = Visibility.Collapsed };
+    private readonly TextBlock _endAndRetryText = new() { TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 328 };
+    private readonly Button _endAndRetry = new() { Padding = new Thickness(10, 3, 10, 3), Visibility = Visibility.Collapsed, HorizontalAlignment = HorizontalAlignment.Right };
     private readonly Button _forceDelete = new() { Padding = new Thickness(10, 3, 10, 3), Visibility = Visibility.Collapsed };
     private readonly StackPanel _actions = new() { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
     private readonly StackPanel _failures = new() { Spacing = 2, Visibility = Visibility.Collapsed };
     private readonly OperationProgress _progress;
     private readonly StackPanel _host;
     private readonly string _operationTitle;
+    private readonly Style? _accentStyle;
     private Func<Action, Task>? _retryAction;
+    private Func<Action, Task>? _endAndRetryAction;
     private Func<Action, Task>? _forceDeleteAction;
     private bool _ended;
     private bool _actionInFlight;
@@ -57,68 +61,14 @@ internal sealed class OperationCard : UserControl
                 _detail.Text = Loc.T("OperationCancelling");
             }
         };
+        _accentStyle = Application.Current.Resources.TryGetValue("AccentButtonStyle", out object? accentStyle) && accentStyle is Style style ? style : null;
         _retry.Content = Loc.T("Retry");
-        if (Application.Current.Resources.TryGetValue("AccentButtonStyle", out object? accentStyle) && accentStyle is Style retryStyle)
-            _retry.Style = retryStyle;
-        _retry.Click += async (_, _) =>
-        {
-            if (_retryAction is not { } run) return;
-            _actionInFlight = true;
-            _retry.IsEnabled = false;
-            _forceDelete.IsEnabled = false;
-            bool started = false;
-            try
-            {
-                await run(() =>
-                {
-                    started = true;
-                    Close();
-                });
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                CrashLog.Write(ex);
-            }
-            finally
-            {
-                _actionInFlight = false;
-                if (!started)
-                {
-                    _retry.IsEnabled = true;
-                    _forceDelete.IsEnabled = _forceDeleteAction is not null;
-                }
-            }
-        };
+        _retry.Click += async (_, _) => await RunActionAsync(_retryAction);
+        if (_accentStyle is not null) _endAndRetry.Style = _accentStyle;
+        _endAndRetry.Content = _endAndRetryText;
+        _endAndRetry.Click += async (_, _) => await RunActionAsync(_endAndRetryAction);
         _forceDelete.Content = Loc.T("ForceDeleteAsAdminButton");
-        _forceDelete.Click += async (_, _) =>
-        {
-            if (_forceDeleteAction is not { } run) return;
-            _actionInFlight = true;
-            _forceDelete.IsEnabled = false;
-            _retry.IsEnabled = false;
-            bool started = false;
-            try
-            {
-                await run(() =>
-                {
-                    started = true;
-                    Close();
-                });
-            }
-            catch (Exception ex) when (ex is not OutOfMemoryException)
-            {
-                CrashLog.Write(ex);
-            }
-            finally
-            {
-                _actionInFlight = false;
-                if (!started)
-                {
-                    _forceDelete.IsEnabled = true;
-                    _retry.IsEnabled = _retryAction is not null;
-                }
-            }
-        };
+        _forceDelete.Click += async (_, _) => await RunActionAsync(_forceDeleteAction);
         _actions.Children.Add(_forceDelete);
         _actions.Children.Add(_retry);
         _actions.Children.Add(_action);
@@ -130,9 +80,43 @@ internal sealed class OperationCard : UserControl
             BorderThickness = new Thickness(1),
             BorderBrush = (Brush)Application.Current.Resources["CardStrokeColorDefaultBrush"],
             Background = (Brush)Application.Current.Resources["AcrylicBackgroundFillColorDefaultBrush"],
-            Child = new StackPanel { Spacing = 6, Children = { _title, _detail, _bar, failuresScroll, _actions } },
+            Child = new StackPanel { Spacing = 6, Children = { _title, _detail, _bar, failuresScroll, _endAndRetry, _actions } },
         };
         host.Children.Add(this);
+    }
+
+    private async Task RunActionAsync(Func<Action, Task>? run)
+    {
+        if (run is null) return;
+        _actionInFlight = true;
+        _action.IsEnabled = false;
+        _retry.IsEnabled = false;
+        _endAndRetry.IsEnabled = false;
+        _forceDelete.IsEnabled = false;
+        bool started = false;
+        try
+        {
+            await run(() =>
+            {
+                started = true;
+                Close();
+            });
+        }
+        catch (Exception ex) when (ex is not OutOfMemoryException)
+        {
+            CrashLog.Write(ex);
+        }
+        finally
+        {
+            _actionInFlight = false;
+            if (!started)
+            {
+                _action.IsEnabled = true;
+                _retry.IsEnabled = _retryAction is not null;
+                _endAndRetry.IsEnabled = _endAndRetryAction is not null;
+                _forceDelete.IsEnabled = _forceDeleteAction is not null;
+            }
+        }
     }
 
     /// <summary>Shows the share done and the current item. Called on the UI thread.</summary>
@@ -151,7 +135,11 @@ internal sealed class OperationCard : UserControl
     /// Ends the card: a clean finish closes it immediately; failures stay listed until the user closes it. A
     /// failure of the whole operation comes as <paramref name="error"/>.
     /// </summary>
-    public void Finish(string? error, Func<Action, Task>? forceDeleteAction = null, Func<Action, Task>? retryAction = null)
+    public void Finish(
+        string? error,
+        Func<Action, Task>? forceDeleteAction = null,
+        Func<Action, Task>? retryAction = null,
+        (string Label, Func<Action, Task> Action)? endAndRetryAction = null)
     {
         _ended = true;
         IReadOnlyList<OperationFailure> failures = _progress.Failures;
@@ -163,7 +151,12 @@ internal sealed class OperationCard : UserControl
             Close();
             return;
         }
+        _endAndRetryAction = endAndRetryAction?.Action;
+        _endAndRetryText.Text = endAndRetryAction?.Label ?? "";
+        _endAndRetry.Visibility = endAndRetryAction is not null ? Visibility.Visible : Visibility.Collapsed;
+        _endAndRetry.IsEnabled = endAndRetryAction is not null;
         _retryAction = retryAction;
+        _retry.Style = endAndRetryAction is null ? _accentStyle : null;
         _retry.Visibility = retryAction is not null ? Visibility.Visible : Visibility.Collapsed;
         _retry.IsEnabled = retryAction is not null;
         _forceDeleteAction = forceDeleteAction;

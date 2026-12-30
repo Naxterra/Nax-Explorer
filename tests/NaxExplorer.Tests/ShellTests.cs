@@ -319,6 +319,13 @@ internal static class ShellTests
                 Check.That(!liveProgress.IsCancelled, "a locked destination failure must not falsely mark OperationProgress.IsCancelled");
                 Check.Equal(1, liveProgress.Failures.Count, "live locked destination should record one failure");
                 Check.That(liveProgress.Failures[0].Message != Loc.T("OperationFileInUse"), $"live locked destination should name the locking process, got: {liveProgress.Failures[0].Message}");
+                IReadOnlyList<LockingProcessInfo>? locks = liveProgress.Failures[0].LockingProcesses;
+                Check.That(locks is { Count: > 0 } && locks.Any(p => p.Pid == Environment.ProcessId && p.StartTimeUtcFileTime != 0), "Restart Manager should capture locking PID and start timestamp");
+                Check.That(!OperationProgress.IsProtectedRestartManagerType(5), "RmConsole (5) must not be treated as a protected system type");
+                Check.That(OperationProgress.IsProtectedRestartManagerType(1000), "RmCritical (1000) must be treated as a protected system type");
+                Check.That(OperationProgress.IsProtectedRestartManagerType(3) && OperationProgress.IsProtectedRestartManagerType(4), "RmService (3) and RmExplorer (4) must be protected");
+                (bool selfClosed, List<string> selfFailed) = ShellActions.CloseLockingProcesses(locks!);
+                Check.That(!selfClosed && selfFailed.Count > 0, "CloseLockingProcesses must refuse to terminate the current process");
             }
 
             // A destination sharing violation during copy from a virtual ZIP shell item (whose SIGDN_FILESYSPATH is null)

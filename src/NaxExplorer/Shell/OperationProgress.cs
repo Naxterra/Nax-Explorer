@@ -25,7 +25,13 @@ internal interface IFileOperationProgressSink
 }
 
 /// <summary>One failed item of an operation and the reason Windows gave.</summary>
-internal sealed record OperationFailure(string Name, string Message, string? Path = null, bool IsAccessDenied = false, string? SourcePath = null);
+internal sealed record OperationFailure(
+    string Name,
+    string Message,
+    string? Path = null,
+    bool IsAccessDenied = false,
+    string? SourcePath = null,
+    IReadOnlyList<Core.LockingProcessInfo>? LockingProcesses = null);
 
 /// <summary>
 /// Follows one operation for the app's own progress window: the share done, the item being worked on and the items that
@@ -100,9 +106,9 @@ internal sealed class OperationProgress : IFileOperationProgressSink
         Changed?.Invoke(_share, _current);
     }
 
-    internal void AddFailure(string name, string message, string? path = null, bool isAccessDenied = false)
+    internal void AddFailure(string name, string message, string? path = null, bool isAccessDenied = false, IReadOnlyList<Core.LockingProcessInfo>? lockingProcesses = null)
     {
-        lock (_failures) _failures.Add(new OperationFailure(name, message, path, isAccessDenied));
+        lock (_failures) _failures.Add(new OperationFailure(name, message, path, isAccessDenied, path, lockingProcesses));
     }
 
     internal static bool IsAccessDeniedResult(int result) => unchecked((uint)result) is
@@ -154,13 +160,18 @@ internal sealed class OperationProgress : IFileOperationProgressSink
         {
             string? path = lockingPath ?? NameOf(item, 0x80058000 /* SIGDN_FILESYSPATH */);
             string? source = failureSourcePath ?? NameOf(item, 0x80058000 /* SIGDN_FILESYSPATH */) ?? NameOf(item, 0x80028001 /* SIGDN_DESKTOPABSOLUTEPARSING */);
-            lock (_failures) _failures.Add(new OperationFailure(NameOf(item) ?? "?", DescribeShellFailure(result, path, fallbackLockingPath), path, IsAccessDeniedResult(result), source));
+            string message = DescribeShellFailure(result, path, fallbackLockingPath, out IReadOnlyList<Core.LockingProcessInfo>? locking);
+            lock (_failures) _failures.Add(new OperationFailure(NameOf(item) ?? "?", message, path, IsAccessDeniedResult(result), source, locking));
         }
         return _cancel ? Cancelled : 0;
     }
 
-    internal static string DescribeShellFailure(int result, string? path = null, string? fallbackPath = null)
+    internal static string DescribeShellFailure(int result, string? path = null, string? fallbackPath = null) =>
+        DescribeShellFailure(result, path, fallbackPath, out _);
+
+    internal static string DescribeShellFailure(int result, string? path, string? fallbackPath, out IReadOnlyList<Core.LockingProcessInfo>? lockingProcesses)
     {
+        lockingProcesses = null;
         switch (unchecked((uint)result))
         {
             case 0x80270002u: // COPYENGINE_E_REQUIRES_ELEVATION
@@ -196,9 +207,17 @@ internal sealed class OperationProgress : IFileOperationProgressSink
             case 0x80270027u: // COPYENGINE_E_SHARING_VIOLATION_SRC
             case 0x80270028u: // COPYENGINE_E_SHARING_VIOLATION_DEST
             case 0x80070020u: // ERROR_SHARING_VIOLATION
-                return (FindLockingApps(path) ?? FindLockingApps(fallbackPath)) is { Length: > 0 } apps
-                    ? Loc.F("OperationFileInUseBy", apps)
-                    : Loc.T("OperationFileInUse");
+            {
+                IReadOnlyList<Core.LockingProcessInfo> found = FindLockingProcesses(path);
+                if (found.Count == 0 && fallbackPath is not null) found = FindLockingProcesses(fallbackPath);
+                if (found.Count > 0)
+                {
+                    lockingProcesses = found;
+                    List<string> names = found.Select(p => p.AppName).Where(n => !string.IsNullOrWhiteSpace(n)).Distinct(StringComparer.OrdinalIgnoreCase).Take(3).ToList();
+                    if (names.Count > 0) return Loc.F("OperationFileInUseBy", string.Join(", ", names));
+                }
+                return Loc.T("OperationFileInUse");
+            }
             case 0x80270029u: // COPYENGINE_E_ALREADY_EXISTS_NORMAL
             case 0x8027002Au: // COPYENGINE_E_ALREADY_EXISTS_READONLY
             case 0x8027002Bu: // COPYENGINE_E_ALREADY_EXISTS_SYSTEM
@@ -216,30 +235,47 @@ internal sealed class OperationProgress : IFileOperationProgressSink
         }
     }
 
-    private static string? FindLockingApps(string? path)
+    internal static IReadOnlyList<Core.LockingProcessInfo> FindLockingProcesses(string? path)
     {
-        if (string.IsNullOrWhiteSpace(path) || Core.PathTools.IsShellPlace(path) || !File.Exists(path)) return null;
+        if (string.IsNullOrWhiteSpace(path) || Core.PathTools.IsShellPlace(path) || !File.Exists(path)) return [];
         try
         {
             var sessionKey = new char[33]; // CCH_RM_SESSION_KEY + 1
-            if (RmStartSession(out uint handle, 0, sessionKey) != 0) return null;
+            if (RmStartSession(out uint handle, 0, sessionKey) != 0) return [];
             try
             {
-                if (RmRegisterResources(handle, 1, [path], 0, IntPtr.Zero, 0, null) != 0) return null;
+                if (RmRegisterResources(handle, 1, [path], 0, IntPtr.Zero, 0, null) != 0) return [];
                 uint needed = 0, count = 0, reasons = 0;
                 int status = RmGetList(handle, out needed, ref count, null, ref reasons);
-                if (status != 234 /* ERROR_MORE_DATA */ || needed == 0) return null;
+                if (status != 234 /* ERROR_MORE_DATA */ || needed == 0) return [];
                 var info = new RM_PROCESS_INFO[needed];
                 count = needed;
-                if (RmGetList(handle, out needed, ref count, info, ref reasons) != 0 || count == 0) return null;
-                List<string> names = info.Take((int)count)
-                    .Select(p => p.strAppName?.Trim())
-                    .Where(n => !string.IsNullOrEmpty(n))
-                    .Distinct(StringComparer.OrdinalIgnoreCase)
-                    .Take(3)
-                    .Cast<string>()
-                    .ToList();
-                return names.Count > 0 ? string.Join(", ", names) : null;
+                if (RmGetList(handle, out needed, ref count, info, ref reasons) != 0 || count == 0) return [];
+                var result = new List<Core.LockingProcessInfo>((int)count);
+                var seen = new HashSet<int>();
+                for (int i = 0; i < count; i++)
+                {
+                    RM_PROCESS_INFO entry = info[i];
+                    int pid = entry.Process.dwProcessId;
+                    if (pid <= 0 || !seen.Add(pid)) continue;
+                    string? procName = null;
+                    string? exePath = null;
+                    try
+                    {
+                        using var proc = System.Diagnostics.Process.GetProcessById(pid);
+                        procName = proc.ProcessName;
+                        try { exePath = proc.MainModule?.FileName; }
+                        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException) { }
+                    }
+                    catch (Exception ex) when (ex is ArgumentException or System.ComponentModel.Win32Exception or InvalidOperationException) { }
+
+                    string appName = entry.strAppName?.Trim() ?? "";
+                    if (string.IsNullOrEmpty(appName)) appName = procName ?? $"PID {pid}";
+                    long startFileTime = ((long)entry.Process.ProcessStartTime.dwHighDateTime << 32) | (uint)entry.Process.ProcessStartTime.dwLowDateTime;
+                    bool isProtectedType = IsProtectedRestartManagerType(entry.ApplicationType);
+                    result.Add(new Core.LockingProcessInfo(pid, appName, procName, exePath, startFileTime, isProtectedType));
+                }
+                return result;
             }
             finally
             {
@@ -248,9 +284,13 @@ internal sealed class OperationProgress : IFileOperationProgressSink
         }
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or SEHException or ExternalException)
         {
-            return null;
+            return [];
         }
     }
+
+    // RM_APP_TYPE values from RestartManager.h: RmService=3, RmExplorer=4, RmConsole=5, RmCritical=1000.
+    internal static bool IsProtectedRestartManagerType(int applicationType) =>
+        applicationType is 3 or 4 or 1000;
 
     [StructLayout(LayoutKind.Sequential)]
     private struct RM_UNIQUE_PROCESS

@@ -334,7 +334,8 @@ internal static class ShellActions
                     name => progress.Report(0, name));
                 foreach (Core.FastDeleteFailure failure in fast.Failures)
                 {
-                    progress.AddFailure(failure.Name, OperationProgress.DescribeShellFailure(OperationProgress.HResultFromWin32(failure.Win32Error), failure.Path), failure.Path, failure.Win32Error is 5 or 1314);
+                    string message = OperationProgress.DescribeShellFailure(OperationProgress.HResultFromWin32(failure.Win32Error), failure.Path, null, out IReadOnlyList<Core.LockingProcessInfo>? locking);
+                    progress.AddFailure(failure.Name, message, failure.Path, failure.Win32Error is 5 or 1314, locking);
                 }
                 if (!progress.IsCancelled && fast.FallbackToShell.Count > 0)
                 {
@@ -349,7 +350,8 @@ internal static class ShellActions
                         priorFailuresExist: progress.Failures.Count > 0);
                     foreach (Core.FastDeleteFailure failure in parentFailures)
                     {
-                        progress.AddFailure(failure.Name, OperationProgress.DescribeShellFailure(OperationProgress.HResultFromWin32(failure.Win32Error), failure.Path), failure.Path, failure.Win32Error is 5 or 1314);
+                        string message = OperationProgress.DescribeShellFailure(OperationProgress.HResultFromWin32(failure.Win32Error), failure.Path, null, out IReadOnlyList<Core.LockingProcessInfo>? locking);
+                        progress.AddFailure(failure.Name, message, failure.Path, failure.Win32Error is 5 or 1314, locking);
                     }
                     if (!progress.IsCancelled && needsElevation.Count > 0)
                     {
@@ -649,6 +651,100 @@ internal static class ShellActions
         {
             if (advised) operation.Unadvise(cookie);
             Native.Release(operation);
+        }
+    }
+
+    /// <summary>
+    /// Safely closes user-confirmed locking processes: verifies each process is still non-protected and matches its
+    /// recorded start timestamp (preventing PID-reuse races), tries CloseMainWindow first, and falls back to Kill.
+    /// </summary>
+    public static (bool AllClosed, List<string> FailedNames) CloseLockingProcesses(IReadOnlyList<Core.LockingProcessInfo> processes)
+    {
+        var failed = new List<string>();
+        int selfPid = Environment.ProcessId;
+        foreach (Core.LockingProcessInfo info in processes)
+        {
+            if (Core.LockingProcessGuard.IsProtectedProcess(info, selfPid))
+            {
+                failed.Add(info.AppName);
+                continue;
+            }
+            try
+            {
+                using var proc = System.Diagnostics.Process.GetProcessById(info.Pid);
+                if (proc.HasExited) continue;
+
+                // Require a recorded start timestamp to guard against PID reuse between Restart Manager discovery and confirmation.
+                if (info.StartTimeUtcFileTime == 0)
+                {
+                    failed.Add(info.AppName);
+                    continue;
+                }
+                try
+                {
+                    long actualStart = proc.StartTime.ToFileTimeUtc();
+                    if (Math.Abs(actualStart - info.StartTimeUtcFileTime) > 10_000_000L)
+                        continue;
+                }
+                catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+                {
+                    if (!TryIsExited(proc)) failed.Add(info.AppName);
+                    continue;
+                }
+
+                string? liveExe = null;
+                try { liveExe = proc.MainModule?.FileName; }
+                catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException) { }
+                if (Core.LockingProcessGuard.IsProtectedProcess(info with { ProcessName = proc.ProcessName, ExecutablePath = liveExe ?? info.ExecutablePath }, selfPid))
+                {
+                    failed.Add(info.AppName);
+                    continue;
+                }
+
+                if (proc.MainWindowHandle != IntPtr.Zero)
+                {
+                    proc.CloseMainWindow();
+                    if (proc.WaitForExit(1500)) continue;
+                }
+                if (!proc.HasExited)
+                {
+                    proc.Kill(entireProcessTree: false);
+                    if (!proc.WaitForExit(3000) && !proc.HasExited)
+                        failed.Add(info.AppName);
+                }
+            }
+            catch (ArgumentException)
+            {
+                // Process already exited.
+            }
+            catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+            {
+                if (!IsPidGone(info.Pid)) failed.Add(info.AppName);
+            }
+        }
+        return (failed.Count == 0, failed);
+    }
+
+    private static bool TryIsExited(System.Diagnostics.Process proc)
+    {
+        try { return proc.HasExited; }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException) { return false; }
+    }
+
+    private static bool IsPidGone(int pid)
+    {
+        try
+        {
+            using var p = System.Diagnostics.Process.GetProcessById(pid);
+            return p.HasExited;
+        }
+        catch (ArgumentException)
+        {
+            return true;
+        }
+        catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or InvalidOperationException)
+        {
+            return false;
         }
     }
 
