@@ -2175,7 +2175,7 @@ public sealed partial class FilePane : UserControl
     }
 
     /// <summary>Checks a copy or move, then runs it with the app's own windows. Returns false when it did not start.</summary>
-    private async Task<bool> CheckedTransfer(IReadOnlyList<string> paths, string target, bool move, bool allowExternalHandoff = true)
+    private async Task<bool> CheckedTransfer(IReadOnlyList<string> paths, string target, bool move, bool allowExternalHandoff = true, bool allowRetry = true)
     {
         if (RefuseShellItems(paths) || PathTools.IsShellPlace(target)) return false;
         if (move && paths.Any(CompressedFolders.IsStagedLocation))
@@ -2192,7 +2192,7 @@ public sealed partial class FilePane : UserControl
             case TransferProblem.Nothing:
                 return false;
         }
-        return await _owner.TransferAsync(paths, target, move, allowExternalHandoff);
+        return await _owner.TransferAsync(paths, target, move, allowExternalHandoff, allowRetry);
     }
 
     internal async void Delete(bool permanently)
@@ -2887,7 +2887,7 @@ public sealed partial class FilePane : UserControl
             ArchiveEngineAvailability detected = ArchiveEngine.Detect(Settings.SevenZipPath, Settings.WinRarPath);
             ArchiveEngineKind active = ArchiveEngine.ResolveActive(Settings, detected);
             string what = entryPaths.Count == 1 ? ArchiveEntryDisplayName(entryPaths[0]) : Loc.F("ItemCount", entryPaths.Count);
-            string title = Loc.F("ExtractingTitle", what, PlaceName(destination));
+            string title = Loc.F(entryPaths.Count == 1 ? "ExtractingTitle" : "ExtractingTitlePlural", what, PlaceName(destination));
             StagedArchiveTransfer? staged = await _owner.RunArchiveOperationAsync<StagedArchiveTransfer>(
                 title,
                 async (progress, token) =>
@@ -2902,7 +2902,7 @@ public sealed partial class FilePane : UserControl
             // Route staged files through CheckedTransfer (in-process IFileOperation) so conflict confirmation and UAC
             // elevation for protected folders like Program Files work identically to normal copies, while keeping
             // stageDirectory alive until the transfer finishes.
-            await CheckedTransfer(staged.ItemPaths, destination, move: false, allowExternalHandoff: false);
+            await CheckedTransfer(staged.ItemPaths, destination, move: false, allowExternalHandoff: false, allowRetry: false);
         }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {

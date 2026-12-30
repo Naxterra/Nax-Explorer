@@ -25,7 +25,7 @@ internal interface IFileOperationProgressSink
 }
 
 /// <summary>One failed item of an operation and the reason Windows gave.</summary>
-internal sealed record OperationFailure(string Name, string Message, string? Path = null, bool IsAccessDenied = false);
+internal sealed record OperationFailure(string Name, string Message, string? Path = null, bool IsAccessDenied = false, string? SourcePath = null);
 
 /// <summary>
 /// Follows one operation for the app's own progress window: the share done, the item being worked on and the items that
@@ -147,18 +147,19 @@ internal sealed class OperationProgress : IFileOperationProgressSink
         return _cancel ? Cancelled : 0;
     }
 
-    private int After(IShellItem item, int result, string? lockingPath = null)
+    private int After(IShellItem item, int result, string? lockingPath = null, string? fallbackLockingPath = null, string? failureSourcePath = null)
     {
         // Success codes such as "skipped" are no failure, and a cancel is not reported per item.
         if (result < 0 && result != Cancelled && result != unchecked((int)0x80270000))
         {
             string? path = lockingPath ?? NameOf(item, 0x80058000 /* SIGDN_FILESYSPATH */);
-            lock (_failures) _failures.Add(new OperationFailure(NameOf(item) ?? "?", DescribeShellFailure(result, path), path, IsAccessDeniedResult(result)));
+            string? source = failureSourcePath ?? NameOf(item, 0x80058000 /* SIGDN_FILESYSPATH */) ?? NameOf(item, 0x80028001 /* SIGDN_DESKTOPABSOLUTEPARSING */);
+            lock (_failures) _failures.Add(new OperationFailure(NameOf(item) ?? "?", DescribeShellFailure(result, path, fallbackLockingPath), path, IsAccessDeniedResult(result), source));
         }
         return _cancel ? Cancelled : 0;
     }
 
-    internal static string DescribeShellFailure(int result, string? path = null)
+    internal static string DescribeShellFailure(int result, string? path = null, string? fallbackPath = null)
     {
         switch (unchecked((uint)result))
         {
@@ -195,7 +196,7 @@ internal sealed class OperationProgress : IFileOperationProgressSink
             case 0x80270027u: // COPYENGINE_E_SHARING_VIOLATION_SRC
             case 0x80270028u: // COPYENGINE_E_SHARING_VIOLATION_DEST
             case 0x80070020u: // ERROR_SHARING_VIOLATION
-                return FindLockingApps(path) is { Length: > 0 } apps
+                return (FindLockingApps(path) ?? FindLockingApps(fallbackPath)) is { Length: > 0 } apps
                     ? Loc.F("OperationFileInUseBy", apps)
                     : Loc.T("OperationFileInUse");
             case 0x80270029u: // COPYENGINE_E_ALREADY_EXISTS_NORMAL
@@ -314,17 +315,21 @@ internal sealed class OperationProgress : IFileOperationProgressSink
     {
         // Only copies need to remember whether the target pre-existed (moves confirm via source disappearance).
         if (!_batchMove && NameOf(item, 0x80058000 /* SIGDN_FILESYSPATH */) is { } sourcePath
-            && ExpectedTargetOf(sourcePath, destination, newName) is { } expectedTarget)
+            && ExpectedTargetOf(item, sourcePath, destination, newName) is { } expectedTarget)
         {
             lock (_failures) _targetExistedBefore.TryAdd(sourcePath, Path.Exists(expectedTarget));
         }
         return Step(item);
     }
 
-    private static string? ExpectedTargetOf(string sourcePath, IShellItem destination, string? newName)
+    private static string? ExpectedTargetOf(IShellItem item, string? sourcePath, IShellItem destination, string? newName)
     {
         string? targetFolder = NameOf(destination, 0x80058000 /* SIGDN_FILESYSPATH */);
-        string? itemName = string.IsNullOrEmpty(newName) ? Path.GetFileName(sourcePath.TrimEnd('\\')) : newName;
+        string? itemName = !string.IsNullOrEmpty(newName)
+            ? newName
+            : !string.IsNullOrEmpty(sourcePath)
+                ? Path.GetFileName(sourcePath.TrimEnd('\\'))
+                : NameOf(item, 0x80018001 /* SIGDN_PARENTRELATIVEPARSING */) ?? NameOf(item, 0 /* SIGDN_NORMALDISPLAY */);
         return !string.IsNullOrEmpty(targetFolder) && !string.IsNullOrEmpty(itemName)
             ? Path.Combine(targetFolder, itemName)
             : null;
@@ -337,9 +342,10 @@ internal sealed class OperationProgress : IFileOperationProgressSink
             return _cancel ? Cancelled : 0;
         }
         string? sourcePath = NameOf(item, 0x80058000 /* SIGDN_FILESYSPATH */);
+        string? failureSourcePath = sourcePath ?? NameOf(item, 0x80028001 /* SIGDN_DESKTOPABSOLUTEPARSING */);
         if (result == RequiresElevation && sourcePath is not null)
         {
-            string? expectedTarget = ExpectedTargetOf(sourcePath, destination, newName);
+            string? expectedTarget = ExpectedTargetOf(item, sourcePath, destination, newName);
             lock (_failures)
             {
                 bool existedBefore = _targetExistedBefore.TryGetValue(sourcePath, out bool existed)
@@ -347,7 +353,7 @@ internal sealed class OperationProgress : IFileOperationProgressSink
                     : expectedTarget is not null && Path.Exists(expectedTarget);
                 _pendingTransferElevation.TryAdd(sourcePath,
                     new PendingTransfer(expectedTarget, isMove, existedBefore, _batchRenameOnCollision,
-                        new OperationFailure(NameOf(item) ?? sourcePath, DescribeShellFailure(result))));
+                        new OperationFailure(NameOf(item) ?? sourcePath, DescribeShellFailure(result), sourcePath, IsAccessDenied: true, SourcePath: sourcePath)));
                 _hasPendingTransferElevation = true;
             }
             return _cancel ? Cancelled : 0;
@@ -368,11 +374,25 @@ internal sealed class OperationProgress : IFileOperationProgressSink
             }
             return _cancel ? Cancelled : 0;
         }
-        // For COPYENGINE_E_SHARING_VIOLATION_DEST during copy/move, query Restart Manager on the destination file.
-        string? lockingPath = result == unchecked((int)0x80270028) && sourcePath is not null
-            ? ExpectedTargetOf(sourcePath, destination, newName)
+        // For destination or generic sharing violations during copy/move (including virtual ZIP/shell sources whose
+        // SIGDN_FILESYSPATH is null), resolve the destination file path so Restart Manager names the locking app.
+        uint code = unchecked((uint)result);
+        string? expectedDest = code is 0x80270028u or 0x80070020u or 0x80270027u
+            ? ExpectedTargetOf(item, sourcePath, destination, newName)
             : null;
-        return After(item, result, lockingPath);
+        string? lockingPath = code switch
+        {
+            0x80270028u or 0x80070020u => expectedDest ?? sourcePath,
+            0x80270027u => sourcePath ?? expectedDest,
+            _ => null,
+        };
+        string? fallbackLockingPath = code switch
+        {
+            0x80070020u => sourcePath,
+            0x80270027u => expectedDest,
+            _ => null,
+        };
+        return After(item, result, lockingPath, fallbackLockingPath, failureSourcePath);
     }
 
     internal void FinishDelete()

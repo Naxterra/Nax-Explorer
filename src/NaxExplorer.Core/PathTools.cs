@@ -168,6 +168,12 @@ public static class PathTools
     /// </summary>
     public static string DisplayPath(string location, Func<string, string> shownName)
     {
+        if (IsShellPlace(location))
+        {
+            string parsing = ParsingName(location);
+            if (!IsShellPlace(parsing) && !parsing.StartsWith("::", StringComparison.Ordinal))
+                location = parsing;
+        }
         List<PathSegment> segments = Segments(location, "");
         if (segments.Count < 2) return location;
         var text = new System.Text.StringBuilder(segments[1].Location);

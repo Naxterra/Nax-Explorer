@@ -369,7 +369,44 @@ internal static class CoreTests
             Check.Equal(@"C:\Benutzer\Anna", PathTools.DisplayPath(@"C:\Users\Anna\", ShownName), "local path");
             Check.Equal(@"C:\", PathTools.DisplayPath(@"C:\", ShownName), "drive root");
             Check.Equal(@"\\server\share\Benutzer\x", PathTools.DisplayPath(@"\\server\share\Users\x", ShownName), "network share");
+            Check.Equal(@"C:\Benutzer\Anna\ModFinder.zip\ModFinder", PathTools.DisplayPath(@"shell:C:\Users\Anna\ModFinder.zip\ModFinder", ShownName), "shell zip path strips shell prefix");
+            Check.Equal("shell:::{645FF040-5081-101B-9F08-00AA002F954E}", PathTools.DisplayPath("shell:::{645FF040-5081-101B-9F08-00AA002F954E}", ShownName), "shell GUID stays intact");
             Check.Equal(PathTools.ThisPc, PathTools.DisplayPath(PathTools.ThisPc, ShownName), "This PC");
+        });
+
+        yield return ("operation_retry_selects_only_failed_sources_for_files_zips_and_folders", "Retrying a failed copy, move, or delete selects only the original source paths that failed across filesystem files, shell ZIP entries, nested folder files, and whole-operation errors.", () =>
+        {
+            string[] zipSources =
+            [
+                @"shell:C:\Downloads\ModFinder_2.zip\ModFinder\Markdig.dll",
+                @"shell:C:\Downloads\ModFinder_2.zip\ModFinder\ModFinder.exe",
+                @"shell:C:\Downloads\ModFinder_2.zip\ModFinder\ModFinder.dll",
+                @"shell:C:\Downloads\ModFinder_2.zip\ModFinder\ModFinder.pdb",
+            ];
+            List<string> zipRetry = OperationRetry.SelectFailedSources(zipSources,
+            [
+                ("ModFinder.exe", @"G:\Mods\ModFinder\ModFinder.exe", @"C:\Downloads\ModFinder_2.zip\ModFinder\ModFinder.exe"),
+                ("ModFinder.dll", @"G:\Mods\ModFinder\ModFinder.dll", null),
+            ]);
+            Check.Sequence(
+                [@"shell:C:\Downloads\ModFinder_2.zip\ModFinder\ModFinder.exe", @"shell:C:\Downloads\ModFinder_2.zip\ModFinder\ModFinder.dll"],
+                zipRetry,
+                "shell ZIP failures map back to exact shell source entries");
+
+            string[] folderSources = [@"C:\src\Keep", @"C:\src\ModFinder"];
+            List<string> folderRetry = OperationRetry.SelectFailedSources(folderSources,
+            [
+                ("ModFinder.exe", @"G:\Mods\ModFinder\ModFinder.exe", @"C:\src\ModFinder\ModFinder.exe"),
+            ]);
+            Check.Sequence([@"C:\src\ModFinder"], folderRetry, "nested file failure maps back to its parent source folder");
+
+            List<string> wholeOpFallback = OperationRetry.SelectFailedSources(folderSources, []);
+            Check.Sequence(folderSources, wholeOpFallback, "whole-operation failure retries all original sources");
+
+            List<string> partialUnmatchedFallback = OperationRetry.SelectFailedSources(
+                [@"C:\src\a.txt", @"C:\src\b.txt"],
+                [("a.txt", @"G:\dest\a.txt", @"C:\src\a.txt"), ("?", null, null)]);
+            Check.Sequence([@"C:\src\a.txt", @"C:\src\b.txt"], partialUnmatchedFallback, "any unmatched failure falls back to all original sources instead of dropping it");
         });
 
         yield return ("search_results_keep_their_order_until_a_column_is_chosen", "Search results stay in the order found, which is the relevance, until a column is chosen; then they sort by name, date or size in either direction.", () =>

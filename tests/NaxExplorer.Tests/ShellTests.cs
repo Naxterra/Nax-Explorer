@@ -305,6 +305,44 @@ internal static class ShellTests
                     Native.Release(srcItem);
                 }
             });
+
+            // A destination sharing violation during copy from a virtual ZIP shell item (whose SIGDN_FILESYSPATH is null)
+            // must still resolve the destination file for Restart Manager and map back to the shell source for Retry.
+            string zipPath = Path.Combine(root, "ModFinder_2.zip");
+            using (var archive = System.IO.Compression.ZipFile.Open(zipPath, System.IO.Compression.ZipArchiveMode.Create))
+            {
+                System.IO.Compression.ZipArchiveEntry entry = archive.CreateEntry("ModFinder/report.txt");
+                using var writer = new StreamWriter(entry.Open());
+                writer.Write("new zip content");
+            }
+            string zipEntryLocation = CompressedFolders.Location(Path.Combine(zipPath, @"ModFinder\report.txt"));
+            OnSta(() =>
+            {
+                Guid iid = Native.IID_IShellItem;
+                Marshal.ThrowExceptionForHR(Native.ParseShellItemPidl(zipEntryLocation, out IntPtr zipPidl));
+                Marshal.ThrowExceptionForHR(Native.SHCreateItemFromIDList(zipPidl, ref iid, out IShellItem zipItem));
+                Marshal.ThrowExceptionForHR(Native.SHCreateItemFromParsingName(destDir, IntPtr.Zero, ref iid, out IShellItem destItem));
+                try
+                {
+                    using var destLock = new FileStream(destFile, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+                    var progress = new OperationProgress();
+                    progress.PostCopyItem(0, zipItem, destItem, null, unchecked((int)0x80270028), null);
+                    progress.PostCopyItem(0, zipItem, destItem, null, unchecked((int)0x80070020), null);
+                    Check.Equal(2, progress.Failures.Count, "expected two sharing violation failures from ZIP source");
+                    Check.That(progress.Failures[0].Message != Loc.T("OperationFileInUse"), $"ZIP destination lock (0x80270028) should name the locking process, got: {progress.Failures[0].Message}");
+                    Check.That(progress.Failures[1].Message != Loc.T("OperationFileInUse"), $"ZIP destination lock (0x80070020) should name the locking process, got: {progress.Failures[1].Message}");
+                    List<string> retryPaths = OperationRetry.SelectFailedSources(
+                        [CompressedFolders.Location(Path.Combine(zipPath, @"ModFinder\other.txt")), zipEntryLocation],
+                        progress.Failures.Select(f => (f.Name, f.Path, f.SourcePath)).ToArray());
+                    Check.Sequence([zipEntryLocation], retryPaths, "ZIP copy failure maps back to the failed shell entry for retry");
+                }
+                finally
+                {
+                    Native.Release(destItem);
+                    Native.Release(zipItem);
+                    Native.ILFree(zipPidl);
+                }
+            });
         });
 
         yield return ("shell_filesystem_bind_parse_resolves_deletable_filesystem_item_and_notimpl_localizes", "Pure filesystem bind-data parsing builds a deletable SFGAO_FILESYSTEM shell item for existing folders while rejecting missing or trailing-dot paths, and E_NOTIMPL maps to a localized message.", () =>

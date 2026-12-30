@@ -17,24 +17,31 @@ internal sealed class OperationCard : UserControl
     private readonly TextBlock _detail = new() { FontSize = 12, TextTrimming = TextTrimming.CharacterEllipsis };
     private readonly ProgressBar _bar = new() { Maximum = 1, IsIndeterminate = true };
     private readonly Button _action = new() { Padding = new Thickness(10, 3, 10, 3) };
+    private readonly Button _retry = new() { Padding = new Thickness(10, 3, 10, 3), Visibility = Visibility.Collapsed };
     private readonly Button _forceDelete = new() { Padding = new Thickness(10, 3, 10, 3), Visibility = Visibility.Collapsed };
     private readonly StackPanel _actions = new() { Orientation = Orientation.Horizontal, Spacing = 8, HorizontalAlignment = HorizontalAlignment.Right };
     private readonly StackPanel _failures = new() { Spacing = 2, Visibility = Visibility.Collapsed };
     private readonly OperationProgress _progress;
     private readonly StackPanel _host;
     private readonly string _operationTitle;
+    private Func<Action, Task>? _retryAction;
     private Func<Action, Task>? _forceDeleteAction;
     private bool _ended;
+    private bool _actionInFlight;
 
-    public OperationCard(StackPanel host, string title, OperationProgress progress)
+    public OperationCard(StackPanel host, string title, OperationProgress progress, bool evictPriorMatching = true)
     {
         _host = host;
         _operationTitle = title;
         _progress = progress;
-        // Retrying the same operation replaces any earlier finished error card for it instead of stacking duplicates.
-        foreach (OperationCard prior in host.Children.OfType<OperationCard>().Where(c => c._ended && string.Equals(c._operationTitle, title, StringComparison.OrdinalIgnoreCase)).ToList())
+        // Retrying the same operation replaces any earlier finished error card for it instead of stacking duplicates,
+        // except transient preparation cards and cards with an active Retry or Force Delete action still in flight.
+        if (evictPriorMatching)
         {
-            host.Children.Remove(prior);
+            foreach (OperationCard prior in host.Children.OfType<OperationCard>().Where(c => c._ended && !c._actionInFlight && string.Equals(c._operationTitle, title, StringComparison.OrdinalIgnoreCase)).ToList())
+            {
+                host.Children.Remove(prior);
+            }
         }
         _title.Text = title;
         _detail.Style = (Style)Application.Current.Resources["SecondaryTextStyle"];
@@ -50,10 +57,14 @@ internal sealed class OperationCard : UserControl
                 _detail.Text = Loc.T("OperationCancelling");
             }
         };
-        _forceDelete.Content = Loc.T("ForceDeleteAsAdminButton");
-        _forceDelete.Click += async (_, _) =>
+        _retry.Content = Loc.T("Retry");
+        if (Application.Current.Resources.TryGetValue("AccentButtonStyle", out object? accentStyle) && accentStyle is Style retryStyle)
+            _retry.Style = retryStyle;
+        _retry.Click += async (_, _) =>
         {
-            if (_forceDeleteAction is not { } run) return;
+            if (_retryAction is not { } run) return;
+            _actionInFlight = true;
+            _retry.IsEnabled = false;
             _forceDelete.IsEnabled = false;
             bool started = false;
             try
@@ -70,10 +81,46 @@ internal sealed class OperationCard : UserControl
             }
             finally
             {
-                if (!started) _forceDelete.IsEnabled = true;
+                _actionInFlight = false;
+                if (!started)
+                {
+                    _retry.IsEnabled = true;
+                    _forceDelete.IsEnabled = _forceDeleteAction is not null;
+                }
+            }
+        };
+        _forceDelete.Content = Loc.T("ForceDeleteAsAdminButton");
+        _forceDelete.Click += async (_, _) =>
+        {
+            if (_forceDeleteAction is not { } run) return;
+            _actionInFlight = true;
+            _forceDelete.IsEnabled = false;
+            _retry.IsEnabled = false;
+            bool started = false;
+            try
+            {
+                await run(() =>
+                {
+                    started = true;
+                    Close();
+                });
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                CrashLog.Write(ex);
+            }
+            finally
+            {
+                _actionInFlight = false;
+                if (!started)
+                {
+                    _forceDelete.IsEnabled = true;
+                    _retry.IsEnabled = _retryAction is not null;
+                }
             }
         };
         _actions.Children.Add(_forceDelete);
+        _actions.Children.Add(_retry);
         _actions.Children.Add(_action);
         var failuresScroll = new ScrollViewer { Content = _failures, MaxHeight = 140, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         Content = new Border
@@ -104,7 +151,7 @@ internal sealed class OperationCard : UserControl
     /// Ends the card: a clean finish closes it immediately; failures stay listed until the user closes it. A
     /// failure of the whole operation comes as <paramref name="error"/>.
     /// </summary>
-    public void Finish(string? error, Func<Action, Task>? forceDeleteAction = null)
+    public void Finish(string? error, Func<Action, Task>? forceDeleteAction = null, Func<Action, Task>? retryAction = null)
     {
         _ended = true;
         IReadOnlyList<OperationFailure> failures = _progress.Failures;
@@ -116,6 +163,9 @@ internal sealed class OperationCard : UserControl
             Close();
             return;
         }
+        _retryAction = retryAction;
+        _retry.Visibility = retryAction is not null ? Visibility.Visible : Visibility.Collapsed;
+        _retry.IsEnabled = retryAction is not null;
         _forceDeleteAction = forceDeleteAction;
         _forceDelete.Visibility = forceDeleteAction is not null ? Visibility.Visible : Visibility.Collapsed;
         _forceDelete.IsEnabled = forceDeleteAction is not null;

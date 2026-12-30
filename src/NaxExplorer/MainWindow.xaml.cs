@@ -1646,7 +1646,18 @@ public sealed partial class MainWindow : Window
     /// Copies or moves with the app's own windows: it asks about conflicts first, then runs the copy engine silently
     /// with a progress card in the corner. Returns false when the user cancelled before anything started.
     /// </summary>
-    internal async Task<bool> TransferAsync(IReadOnlyList<string> paths, string target, bool move, bool allowExternalHandoff = true)
+    internal Task<bool> TransferAsync(IReadOnlyList<string> paths, string target, bool move, bool allowExternalHandoff = true, bool allowRetry = true) =>
+        TransferCoreAsync(paths, target, move, allowExternalHandoff, allowRetry, preconfirmedChoice: null, preconfirmedConflicts: null, onStarted: null);
+
+    private async Task<bool> TransferCoreAsync(
+        IReadOnlyList<string> paths,
+        string target,
+        bool move,
+        bool allowExternalHandoff,
+        bool allowRetry,
+        ConflictChoice? preconfirmedChoice,
+        IReadOnlyList<string>? preconfirmedConflicts,
+        Action? onStarted)
     {
         if (paths.Count == 0) return false;
         if (move && paths.Any(CompressedFolders.IsStagedLocation))
@@ -1673,6 +1684,7 @@ public sealed partial class MainWindow : Window
             {
                 if (await NaxCopyHandoff.TryHandOffAsync(move ? NaxCopyMode.Move : NaxCopyMode.Copy, target, paths))
                 {
+                    onStarted?.Invoke();
                     startedOperation = true;
                     return true;
                 }
@@ -1688,8 +1700,18 @@ public sealed partial class MainWindow : Window
             ConflictChoice? choice = null;
             if (conflicts.Any)
             {
-                if (await AskSafelyAsync(() => FileOperationDialogs.AskConflictAsync(Root.XamlRoot, Root.RequestedTheme, conflicts, FilePane.PlaceName(target), move)) is not { } picked) return false;
-                choice = picked;
+                bool allPreconfirmed = preconfirmedChoice.HasValue
+                    && preconfirmedConflicts is not null
+                    && conflicts.Items.All(item => preconfirmedConflicts.Contains(item, StringComparer.OrdinalIgnoreCase));
+                if (allPreconfirmed)
+                {
+                    choice = preconfirmedChoice;
+                }
+                else
+                {
+                    if (await AskSafelyAsync(() => FileOperationDialogs.AskConflictAsync(Root.XamlRoot, Root.RequestedTheme, conflicts, FilePane.PlaceName(target), move)) is not { } picked) return false;
+                    choice = picked;
+                }
             }
             IReadOnlyList<TransferBatch> batches;
             try { batches = await Task.Run(() => TransferPlan.Plan(paths, target, move, choice, conflicts.Items)); }
@@ -1698,10 +1720,32 @@ public sealed partial class MainWindow : Window
                 ShowMessage(ex.Message, InfoBarSeverity.Error);
                 return false;
             }
-            if (batches.Count == 0) return true;
-            string title = Loc.F(move ? "MovingTitle" : "CopyingTitle", paths.Count == 1 ? Path.GetFileName(paths[0].TrimEnd('\\')) : Loc.F("ItemCount", paths.Count), FilePane.PlaceName(target));
+            if (batches.Count == 0)
+            {
+                onStarted?.Invoke();
+                return true;
+            }
+            onStarted?.Invoke();
+            string titleKey = move
+                ? (paths.Count == 1 ? "MovingTitle" : "MovingTitlePlural")
+                : (paths.Count == 1 ? "CopyingTitle" : "CopyingTitlePlural");
+            string title = Loc.F(titleKey, paths.Count == 1 ? Path.GetFileName(paths[0].TrimEnd('\\')) : Loc.F("ItemCount", paths.Count), FilePane.PlaceName(target));
+            IReadOnlyList<string>? confirmedConflicts = choice.HasValue ? conflicts.Items : null;
             startedOperation = true;
-            completed = await RunOperationAsync(title, progress => ShellActions.TransferAsync(batches, move, Hwnd, progress));
+            completed = await RunOperationAsync(
+                title,
+                progress => ShellActions.TransferAsync(batches, move, Hwnd, progress),
+                buildRetryAction: allowRetry
+                    ? progress =>
+                    {
+                        List<string> failedPaths = OperationRetry.SelectFailedSources(
+                            paths,
+                            progress.Failures.Select(f => (f.Name, f.Path, f.SourcePath)).ToArray());
+                        return failedPaths.Count > 0
+                            ? retryStarted => TransferCoreAsync(failedPaths, target, move, allowExternalHandoff, allowRetry: true, choice, confirmedConflicts, retryStarted)
+                            : null;
+                    }
+                    : null);
         }
         finally
         {
@@ -1769,7 +1813,14 @@ public sealed partial class MainWindow : Window
     /// through the fast permanent-delete pass instead of slow single-threaded COM deletion.
     /// Returns true when the operation completed without a reported failure or cancellation.
     /// </summary>
-    internal async Task<bool> DeleteAsync(IReadOnlyList<string> paths, bool permanently)
+    internal Task<bool> DeleteAsync(IReadOnlyList<string> paths, bool permanently) =>
+        DeleteCoreAsync(paths, permanently, preconfirmedPermanentPaths: null, onStarted: null);
+
+    private async Task<bool> DeleteCoreAsync(
+        IReadOnlyList<string> paths,
+        bool permanently,
+        IReadOnlyList<string>? preconfirmedPermanentPaths,
+        Action? onStarted)
     {
         if (paths.Count == 0) return false;
         if (paths.Any(CompressedFolders.IsStagedLocation))
@@ -1793,9 +1844,14 @@ public sealed partial class MainWindow : Window
             if (plan is null || _closed) return false;
             if (plan.ConfirmationReason is { } reason)
             {
-                bool mixed = plan.RecyclePaths.Count > 0;
-                if (await AskSafelyAsync(async () => (bool?)await FileOperationDialogs.ConfirmPermanentDeleteAsync(Root.XamlRoot, Root.RequestedTheme, plan.PermanentPaths, reason, mixed)) != true)
-                    return false;
+                bool allPreconfirmed = preconfirmedPermanentPaths is not null
+                    && plan.PermanentPaths.All(p => preconfirmedPermanentPaths.Contains(p, StringComparer.OrdinalIgnoreCase));
+                if (!allPreconfirmed)
+                {
+                    bool mixed = plan.RecyclePaths.Count > 0;
+                    if (await AskSafelyAsync(async () => (bool?)await FileOperationDialogs.ConfirmPermanentDeleteAsync(Root.XamlRoot, Root.RequestedTheme, plan.PermanentPaths, reason, mixed)) != true)
+                        return false;
+                }
             }
             if (Settings.UseNaxCopy
                 && plan.RecyclePaths.Count == 0
@@ -1803,11 +1859,17 @@ public sealed partial class MainWindow : Window
             {
                 if (await NaxCopyHandoff.TryHandOffAsync(NaxCopyMode.PermanentDelete, "", plan.PermanentPaths))
                 {
+                    onStarted?.Invoke();
                     startedOperation = true;
                     return true;
                 }
             }
-            string title = Loc.F(plan.RecyclePaths.Count == 0 ? "DeletingForGoodTitle" : "DeletingTitle", what);
+            onStarted?.Invoke();
+            string titleKey = plan.RecyclePaths.Count == 0
+                ? (paths.Count == 1 ? "DeletingForGoodTitle" : "DeletingForGoodTitlePlural")
+                : (paths.Count == 1 ? "DeletingTitle" : "DeletingTitlePlural");
+            string title = Loc.F(titleKey, what);
+            IReadOnlyList<string>? confirmedPermanent = plan.PermanentPaths.Count > 0 ? plan.PermanentPaths : null;
             startedOperation = true;
             completed = await RunOperationAsync(title, async progress =>
             {
@@ -1821,7 +1883,15 @@ public sealed partial class MainWindow : Window
                     paths,
                     progress.Failures.Select(f => (f.Path, f.IsAccessDenied)),
                     CloudRoots.Contains);
-                return eligible.Count > 0 ? onStarted => ForceDeleteAsAdminAsync(eligible, onStarted) : null;
+                return eligible.Count > 0 ? forceStarted => ForceDeleteAsAdminAsync(eligible, forceStarted) : null;
+            }, progress =>
+            {
+                List<string> failedPaths = OperationRetry.SelectFailedSources(
+                    paths,
+                    progress.Failures.Select(f => (f.Name, f.Path, f.SourcePath)).ToArray());
+                return failedPaths.Count > 0
+                    ? retryStarted => DeleteCoreAsync(failedPaths, permanently, confirmedPermanent, retryStarted)
+                    : null;
             });
         }
         finally
@@ -1852,7 +1922,7 @@ public sealed partial class MainWindow : Window
             string what = paths.Count == 1 ? Path.GetFileName(paths[0].TrimEnd('\\')) : Loc.F("ItemCount", paths.Count);
             startedOperation = true;
             IReadOnlyList<string> userCloudRoots = CloudRoots.Folders.Select(f => f.Path).ToArray();
-            await RunOperationAsync(Loc.F("DeletingForGoodTitle", what), progress => ShellActions.ForceDeleteElevatedAsync(paths, Hwnd, progress, userCloudRoots));
+            await RunOperationAsync(Loc.F(paths.Count == 1 ? "DeletingForGoodTitle" : "DeletingForGoodTitlePlural", what), progress => ShellActions.ForceDeleteElevatedAsync(paths, Hwnd, progress, userCloudRoots));
         }
         finally
         {
@@ -1920,7 +1990,7 @@ public sealed partial class MainWindow : Window
                 try { cts.Cancel(); }
                 catch (ObjectDisposedException) { }
             };
-            var prepCard = new OperationCard(OperationsPanel, Loc.F("DeletingTitle", what), prepProgress);
+            var prepCard = new OperationCard(OperationsPanel, Loc.F(paths.Count == 1 ? "DeletingTitle" : "DeletingTitlePlural", what), prepProgress, evictPriorMatching: false);
             App.Instance?.OperationStarted();
             try
             {
@@ -1964,7 +2034,11 @@ public sealed partial class MainWindow : Window
     }
 
     /// <summary>Runs one operation with its progress card; a failure ends up on the card instead of being thrown.</summary>
-    private async Task<bool> RunOperationAsync(string title, Func<OperationProgress, Task> run, Func<OperationProgress, Func<Action, Task>?>? buildForceDeleteAction = null)
+    private async Task<bool> RunOperationAsync(
+        string title,
+        Func<OperationProgress, Task> run,
+        Func<OperationProgress, Func<Action, Task>?>? buildForceDeleteAction = null,
+        Func<OperationProgress, Func<Action, Task>?>? buildRetryAction = null)
     {
         var progress = new OperationProgress();
         var card = new OperationCard(OperationsPanel, title, progress);
@@ -1997,8 +2071,10 @@ public sealed partial class MainWindow : Window
         {
             App.Instance?.OperationEnded();
         }
+        bool hasFailure = error is not null || progress.Failures.Count > 0;
         Func<Action, Task>? forceAction = progress.IsCancelled || _closed ? null : buildForceDeleteAction?.Invoke(progress);
-        card.Finish(error, forceAction);
+        Func<Action, Task>? retryAction = progress.IsCancelled || _closed || !hasFailure ? null : buildRetryAction?.Invoke(progress);
+        card.Finish(error, forceAction, retryAction);
         return error is null && !progress.IsCancelled && progress.Failures.Count == 0;
     }
 
