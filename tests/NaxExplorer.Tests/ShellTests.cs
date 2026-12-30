@@ -306,6 +306,21 @@ internal static class ShellTests
                 }
             });
 
+            // Verify real IFileOperation.PerformOperations against a locked destination does NOT falsely set IsCancelled
+            // when GetAnyOperationsAborted returns true on item failure (which previously hid the Retry button).
+            string liveDest = Fixtures.Write(destDir, "live-locked.txt", "locked live target");
+            string liveSrc = Fixtures.Write(root, @"src\live-locked.txt", "replacement");
+            using (var liveLock = new FileStream(liveDest, FileMode.Open, FileAccess.ReadWrite, FileShare.None))
+            {
+                var liveProgress = new OperationProgress();
+                IReadOnlyList<TransferBatch> liveBatches = TransferPlan.Plan([liveSrc], destDir, move: false, ConflictChoice.Replace, [liveSrc]);
+                try { ShellActions.TransferAsync(liveBatches, move: false, IntPtr.Zero, liveProgress).GetAwaiter().GetResult(); }
+                catch (COMException) { }
+                Check.That(!liveProgress.IsCancelled, "a locked destination failure must not falsely mark OperationProgress.IsCancelled");
+                Check.Equal(1, liveProgress.Failures.Count, "live locked destination should record one failure");
+                Check.That(liveProgress.Failures[0].Message != Loc.T("OperationFileInUse"), $"live locked destination should name the locking process, got: {liveProgress.Failures[0].Message}");
+            }
+
             // A destination sharing violation during copy from a virtual ZIP shell item (whose SIGDN_FILESYSPATH is null)
             // must still resolve the destination file for Restart Manager and map back to the shell source for Retry.
             string zipPath = Path.Combine(root, "ModFinder_2.zip");

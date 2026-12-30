@@ -637,10 +637,12 @@ internal static class ShellActions
             int queued = queue(operation);
             if (queued != 0) throw new COMException(Loc.T("OperationNotStarted"), queued == -1 ? unchecked((int)0x80004005) : queued);
             int done = operation.PerformOperations();
-            if (progress is not null && (IsCancel(done) || operation.GetAnyOperationsAborted(out bool aborted) == 0 && aborted)) progress.Cancel();
             // Only a failure counts: the copy engine also returns success codes other than S_OK, for example when an
             // item was skipped. Failed items are already listed by the progress; anything else is thrown.
             bool listed = progress is not null && progress.Failures.Count > failuresBefore;
+            // IFileOperation reports GetAnyOperationsAborted=true whenever an item failed under FOF_NOERRORUI, even
+            // when the user never cancelled. Only treat aborted as user cancellation when no item failure was listed.
+            if (progress is not null && (IsCancel(done) || (!listed && operation.GetAnyOperationsAborted(out bool aborted) == 0 && aborted))) progress.Cancel();
             if (done < 0 && !IsCancel(done) && !listed) throw new COMException(OperationProgress.DescribeShellFailure(done), done);
         }
         finally
